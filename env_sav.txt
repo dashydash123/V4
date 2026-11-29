@@ -1,111 +1,61 @@
-# Settings for workday_to_flexera.py and validate_workday.py.
-# Save this file as env.txt in the same folder as the scripts and fill it in.
-# (A file named .env in that folder is used instead, if one exists.)
-# No quotes needed, even for paths with spaces.
-# Keep this file out of email, shared drives and Git - it holds your secrets.
+# ---------------------------------------------------------------
+# Saviynt user/account aggregation - settings
+# Copy this file to ".env" (same folder as the script) and fill it in.
+# ---------------------------------------------------------------
 
-# --- Databricks authentication: use ONE of the two ---
-DATABRICKS_TOKEN=paste-your-personal-access-token-here
-# DATABRICKS_CLIENT_ID=
-# DATABRICKS_CLIENT_SECRET=
+# --- Connection ---
+# EIC URL only, no /ECM on the end
+SAVIYNT_URL=https://yourorg.saviyntcloud.com
+SAVIYNT_API_PATH=api/v5
 
-# --- Source (defaults already match the ABI workspace) ---
-DATABRICKS_HOST=adb-3060038306817150.10.azuredatabricks.net
-DATABRICKS_HTTP_PATH=/sql/1.0/warehouses/13861ac29ff00f3e
-DATABRICKS_CATALOG=brewdat_uc_people_prod
-DATABRICKS_SCHEMA=gld_ghq_people_workday_tr
+# --- Authentication ---
+# A Saviynt service account with read access to users and accounts.
+# The script logs in with these and logs in again if the token expires mid-run.
+SAVIYNT_USERNAME=
+SAVIYNT_PASSWORD=
 
-# --- Optional cutoff ---
-# Leave blank for every leaver. Set yyyy-mm-dd to drop leavers who left
-# before that date from the HR roster (raw sheets always keep everything).
-TERMINATION_CUTOFF_DATE=
+# Fallback only: paste a bearer token here if your tenant blocks username/password
+# login (e.g. one generated through the OAuth token-exchange flow in Postman).
+# Leave blank normally.
+SAVIYNT_ACCESS_TOKEN=
 
-# --- Rehire rule ---
-# Someone still in the headcount view counts as employed even if the
-# termination view holds a past date for them (a rehire).
-# Set a number of days to treat very recent terminations as leavers anyway,
-# which guards against headcount snapshot lag. 0 = headcount always wins.
-REHIRE_GRACE_DAYS=0
+# --- What counts as "active" ---
+# User statuskey: 1 = Active, 0 = Inactive
+USER_ACTIVE_STATUS=1
+# Account status values to treat as active, comma-separated (1 = Active).
+# Add others your tenant uses if needed, e.g. 1,3
+ACCOUNT_ACTIVE_STATUSES=1
+
+# Optional: endpoints to leave out of the counts, comma-separated
+# (e.g. the Saviynt endpoint itself, which every user has an account on)
+EXCLUDE_ENDPOINTS=
+
+# Optional: extra user attributes to request, comma-separated.
+# Leave blank to get Saviynt's defaults (username, email, statuskey, firstname,
+# lastname, employeeid + any non-blank attributes).
+USER_RESPONSE_FIELDS=createdate,startdate,enddate,updatedate,lastlogin
+
+# --- High / Low usage ---
+# accounts     = number of active accounts the user holds
+# applications = number of distinct applications (endpoints) they have an active account on
+THRESHOLD_BASIS=accounts
+# "High Usage" when the chosen count is >= this number, otherwise "Low Usage"
+HIGH_USAGE_THRESHOLD=5
+
+# --- Accounts file ---
+# false = only accounts linked to an active user
+# true  = also include accounts owned by inactive users and orphan accounts
+#         (each row is tagged in the owner_mapping column)
+INCLUDE_UNMAPPED_ACCOUNTS=false
 
 # --- Output ---
-# Folder for the files below. A relative folder starts from the scripts' folder;
-# a full path (e.g. C:\Flexera Output) is used as is.
+# Folder for the 3 CSVs (relative paths are relative to the script's folder)
 OUTPUT_DIR=output
-# File names. A plain name goes in OUTPUT_DIR; a full path is used as is.
-# Each file keeps its name and is overwritten every run.
-OUTPUT_EXCEL_FILE=workday_hr_data.xlsx
-OUTPUT_CSV_FILE=hr_roster.csv
-# The log is added to on every run (rolls over to .log.1 at 5 MB).
-LOG_FILE=workday_to_flexera.log
-# validate_workday.py files (same rules)
-VALIDATION_EXCEL_FILE=validation.xlsx
-VALIDATION_LOG_FILE=validate_workday.log
 
-# --- Saviynt contractors (used by workday_to_flexera.py only) ---
-# Contractors whose email is not already in the HR roster are added to it.
-# Use ONE of:
-#   a) a OneDrive-synced copy of the SharePoint file (recommended), e.g.
-#      the ELP_Automation copy - already filled in below
-#   b) the SharePoint link, or the path to the "Saviynt" .url shortcut, which
-#      is downloaded via Microsoft Graph and needs the three GRAPH_* settings.
-# Leave blank to skip Saviynt.
-SAVIYNT_SOURCE=C:\Users\srv_global_flexera\OneDrive - Anheuser-Busch InBev\ELP_Automation\Saviynt_Contractors_Data.xlsx
-# Sheet to read; blank = first sheet
-SAVIYNT_SHEET=AnalyticsHistory
-# Saviynt column used as the roster id. username is unique per contractor;
-# text values (e.g. ADAM.WOODILL) are fine - Flexera's id is just text.
-# Contractors whose username is already a Workday id are skipped and listed
-# on the Saviynt_Skipped sheet, so they can't overwrite an employee.
-SAVIYNT_ID_COLUMN=username
-# Option b) only: where the downloaded copy is saved (overwritten each run)
-SAVIYNT_DOWNLOAD_FILE=saviynt_contractors.xlsx
-# Option b) only: Entra app with Files.Read.All or Sites.Read.All
-GRAPH_TENANT_ID=
-GRAPH_CLIENT_ID=
-GRAPH_CLIENT_SECRET=
-
-# --- Departures (used by workday_to_flexera.py only) ---
-# Flexera keeps a user's last status when they are missing from an upload.
-# This file records what was last uploaded successfully. Saviynt contractors
-# who were active in it but are missing today are sent once as "Not employed".
-# Workday people are left out (Workday leavers come from the termination
-# view); any who vanish are only listed on the Workday_Missing sheet.
-# It is only updated after a successful upload. Don't delete it.
-# First time: copy the last roster you uploaded to Flexera (e.g.
-# hr_roster_20261106.csv) to this name so earlier contractors are covered.
-ROSTER_STATE_FILE=flexera_roster_state.csv
-# Safety stop: if more Saviynt contractors than this vanish in one run,
-# nothing is uploaded (usually the Saviynt file came back incomplete or
-# SAVIYNT_SOURCE is blank). Raise it for one run if the departures are real.
-MAX_DEPARTURES_PER_RUN=500
-
-# --- Flexera upload (used by workday_to_flexera.py only) ---
-# yes = upload the HR roster CSV after building it; no = build files only
-FLEXERA_UPLOAD=yes
-# From the Application Registration with 'Manage SaaS data import API
-# integrations' permission. Copy the token URL from your working ADO script.
-FLEXERA_TOKEN_URL=
-FLEXERA_CLIENT_ID=
-FLEXERA_CLIENT_SECRET=
-# HR roster import configuration ID (top of the API Integration panel).
-# UAT and production have different IDs - use the one for the tenant you
-# are uploading to.
-FLEXERA_CONFIG_ID=
-# Full URLs from steps 1 and 3 of the API Integration panel (scroll right in
-# each box to copy the whole line after POST). Replace the configuration ID
-# inside each URL with {config_id}, so both always follow FLEXERA_CONFIG_ID:
-#   .../api/saas/import/v1/configs/{config_id}/...
-FLEXERA_UPLOAD_URL_ENDPOINT=
-FLEXERA_SUBMIT_ENDPOINT=
-
-# Columns sent to Flexera, comma-separated. Blank = all of them.
-# id, email, employmentStatus and name are always sent (Flexera requires them).
-# The import configuration in Flexera must map the same columns:
-#   id = Unique user identifier       country = Country of the user
-#   email = Email address of the user location = Location of the user
-#   employmentStatus = Employment status   department = Department of the user
-#   name = Full name of the user      employeeId = Employee ID of the user
-#   employeeType = Employee type      hireDate = Hire date of the user
-#   terminationDate = Termination date     costCenter = Cost center of the user
-#   isDeleted = Deletion status
-FLEXERA_COLUMNS=id,email,employmentStatus,name,country,location,department,employeeId,employeeType,terminationDate,costCenter
+# --- Network ---
+PAGE_SIZE=500
+REQUEST_TIMEOUT=120
+# If Zscaler/corporate proxy causes certificate errors, point this at the
+# corporate root CA .pem file. Only set SSL_VERIFY=false as a last resort.
+SSL_CA_BUNDLE=
+SSL_VERIFY=true
