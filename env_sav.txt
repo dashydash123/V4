@@ -1,61 +1,67 @@
-# ---------------------------------------------------------------
-# Saviynt user/account aggregation - settings
-# Copy this file to ".env" (same folder as the script) and fill it in.
-# ---------------------------------------------------------------
+# ==========================================================================
+# saviynt_flexera.env  -  settings for saviynt_flexera.py
+# Keep next to the script. Contains secrets - do not share or commit.
+# ==========================================================================
 
-# --- Connection ---
-# EIC URL only, no /ECM on the end
-SAVIYNT_URL=https://yourorg.saviyntcloud.com
+# ---------------- Saviynt EIC ----------------
+SAVIYNT_URL=https://<tenant>.saviyntcloud.com
 SAVIYNT_API_PATH=api/v5
-
-# --- Authentication ---
-# A Saviynt service account with read access to users and accounts.
-# The script logs in with these and logs in again if the token expires mid-run.
 SAVIYNT_USERNAME=
 SAVIYNT_PASSWORD=
 
-# Fallback only: paste a bearer token here if your tenant blocks username/password
-# login (e.g. one generated through the OAuth token-exchange flow in Postman).
-# Leave blank normally.
-SAVIYNT_ACCESS_TOKEN=
+# Records per page for getUser / getAccounts
+SAVIYNT_PAGE_SIZE=500
 
-# --- What counts as "active" ---
-# User statuskey: 1 = Active, 0 = Inactive
-USER_ACTIVE_STATUS=1
-# Account status values to treat as active, comma-separated (1 = Active).
-# Add others your tenant uses if needed, e.g. 1,3
-ACCOUNT_ACTIVE_STATUSES=1
+# Saviynt WAF limit is 5000 requests / IP / 5 minutes - keep headroom
+SAVIYNT_MAX_CALLS_PER_5MIN=4000
 
-# Optional: endpoints to leave out of the counts, comma-separated
-# (e.g. the Saviynt endpoint itself, which every user has an account on)
-EXCLUDE_ENDPOINTS=
+# Test runs: only process the first N active users (0 = all users)
+SAVIYNT_USER_LIMIT=50
 
-# Optional: extra user attributes to request, comma-separated.
+# ---------------- File 1: active users ----------------
+# Extra user attributes to return.
 # Leave blank to get Saviynt's defaults (username, email, statuskey, firstname,
 # lastname, employeeid + any non-blank attributes).
+# When set, those six defaults are still always requested.
 USER_RESPONSE_FIELDS=createdate,startdate,enddate,updatedate,lastlogin
 
-# --- High / Low usage ---
-# accounts     = number of active accounts the user holds
-# applications = number of distinct applications (endpoints) they have an active account on
-THRESHOLD_BASIS=accounts
-# "High Usage" when the chosen count is >= this number, otherwise "Low Usage"
-HIGH_USAGE_THRESHOLD=5
+# ---------------- File 2: active accounts ----------------
+# per_user = one getAccounts call per active username (precise; ~163K users
+#            at 4000 calls/5 min = roughly 3.5 hours)
+# bulk     = page through all accounts matching ACCOUNT_QUERY and keep only
+#            those owned by active users (fewer calls if active accounts
+#            are far fewer than 8.8M)
+ACCOUNT_FETCH_MODE=per_user
 
-# --- Accounts file ---
-# false = only accounts linked to an active user
-# true  = also include accounts owned by inactive users and orphan accounts
-#         (each row is tagged in the owner_mapping column)
-INCLUDE_UNMAPPED_ACCOUNTS=false
+# Account status values counted as active (checked in the script, case-insensitive)
+ACTIVE_ACCOUNT_STATUSES=1,Active,Manually Provisioned
 
-# --- Output ---
-# Folder for the 3 CSVs (relative paths are relative to the script's folder)
-OUTPUT_DIR=output
+# Optional server-side filter sent to getAccounts as accountQuery.
+# Leave blank in per_user mode (the status filter above does the job).
+# In bulk mode, if blank, acc.status='1' is used.
+ACCOUNT_QUERY=
 
-# --- Network ---
-PAGE_SIZE=500
-REQUEST_TIMEOUT=120
-# If Zscaler/corporate proxy causes certificate errors, point this at the
-# corporate root CA .pem file. Only set SSL_VERIFY=false as a last resort.
-SSL_CA_BUNDLE=
-SSL_VERIFY=true
+# Columns written to the active accounts file
+ACCOUNT_OUTPUT_FIELDS=username,endpoint,securitysystem,name,accountID,accountKey,accounttype,status,lastlogondate,createdon,updatedate
+
+# ---------------- File 3: summary + usage category ----------------
+# accounts  = count of active accounts per user
+# endpoints = count of distinct applications (endpoints) with an active account
+USAGE_BASIS=accounts
+# High Usage if the chosen count >= threshold, else Low Usage
+USAGE_THRESHOLD=5
+HIGH_USAGE_LABEL=High Usage
+LOW_USAGE_LABEL=Low Usage
+
+# ---------------- Flexera One SaaS (optional) ----------------
+# true = upload the summary file to the Flexera data import below
+FLEXERA_PUSH=false
+# Region host (e.g. westeurope) or the full base URL (same base as the ADO script)
+FLEXERA_REGION=
+FLEXERA_API_BASE=
+# Defaults to <base>/idp/api/connect/token
+FLEXERA_TOKEN_URL=
+FLEXERA_CLIENT_ID=
+FLEXERA_CLIENT_SECRET=
+# Data imports > (import) > Actions > API integration
+FLEXERA_CONFIG_ID=
