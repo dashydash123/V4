@@ -3,8 +3,18 @@
 # Keep next to the script. Contains secrets - do not share or commit.
 # ==========================================================================
 
+# ---------------- Network / SSL ----------------
+# Keep true on the corporate network: Python 3.13+ rejects the TLS-inspection
+# root certificate ("Basic Constraints of CA cert not marked critical").
+# Certificates are still verified.
+SSL_RELAX_STRICT=true
+# Optional: path to your company root certificate (Base-64 .cer/.pem),
+# only needed if you still get CERTIFICATE_VERIFY_FAILED. Blank = Windows store.
+SSL_CA_BUNDLE=
+
 # ---------------- Saviynt EIC ----------------
-SAVIYNT_URL=https://<tenant>.saviyntcloud.com
+# Tenant address only - no /ECM at the end (the script adds it)
+SAVIYNT_URL=https://ssm-abinbev.ssmcloud.net
 SAVIYNT_API_PATH=api/v5
 SAVIYNT_USERNAME=
 SAVIYNT_PASSWORD=
