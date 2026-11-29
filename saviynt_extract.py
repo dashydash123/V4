@@ -38,6 +38,8 @@ import csv
 import json
 import logging
 import os
+import socket
+import ssl
 import sys
 import time
 import urllib.error
@@ -46,7 +48,9 @@ import urllib.request
 from collections import deque
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-ENV_FILE = os.path.join(SCRIPT_DIR, "saviynt_flexera.env")
+# Settings file: <script name>.env (e.g. Savient.env) if it exists, else saviynt_flexera.env
+_own_env = os.path.join(SCRIPT_DIR, os.path.splitext(os.path.basename(__file__))[0] + ".env")
+ENV_FILE = _own_env if os.path.exists(_own_env) else os.path.join(SCRIPT_DIR, "saviynt_flexera.env")
 
 USERS_CSV = os.path.join(SCRIPT_DIR, "saviynt_active_users.csv")
 ACCOUNTS_CSV = os.path.join(SCRIPT_DIR, "saviynt_active_accounts.csv")
@@ -104,6 +108,36 @@ def cfg_list(key, default=""):
 # --------------------------------------------------------------------------
 # HTTP helpers
 # --------------------------------------------------------------------------
+_SSL_CONTEXT = None
+
+
+def ssl_context():
+    """
+    Certificate verification stays ON. Two corporate-network adjustments:
+      - SSL_CA_BUNDLE: optional extra root certificate(s) (.pem/.crt), e.g. the
+        Zscaler root exported from the Windows certificate store.
+      - SSL_RELAX_STRICT (default true): Python 3.13+ turns on VERIFY_X509_STRICT,
+        which rejects TLS-inspection root certificates whose Basic Constraints
+        are not marked critical ("Basic Constraints of CA cert not marked
+        critical"). This switches off only that extra strictness; the chain,
+        hostname and expiry are still verified.
+    """
+    global _SSL_CONTEXT
+    if _SSL_CONTEXT is None:
+        ctx = ssl.create_default_context()  # on Windows this loads the Windows certificate store
+        bundle = str(cfg("SSL_CA_BUNDLE", "") or "").strip()
+        if bundle:
+            if not os.path.isabs(bundle):
+                bundle = os.path.join(SCRIPT_DIR, bundle)
+            if not os.path.exists(bundle):
+                sys.exit(f"SSL_CA_BUNDLE file not found: {bundle}")
+            ctx.load_verify_locations(cafile=bundle)
+        if cfg_bool("SSL_RELAX_STRICT", "true") and hasattr(ssl, "VERIFY_X509_STRICT"):
+            ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        _SSL_CONTEXT = ctx
+    return _SSL_CONTEXT
+
+
 def http_request(method, url, headers=None, body=None, timeout=120, retries=3):
     """Returns (status, text). Retries on 429 / 5xx / network errors."""
     data = None
@@ -112,7 +146,7 @@ def http_request(method, url, headers=None, body=None, timeout=120, retries=3):
     for attempt in range(1, retries + 1):
         req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with urllib.request.urlopen(req, timeout=timeout, context=ssl_context()) as resp:
                 return resp.status, resp.read().decode("utf-8", errors="replace")
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", errors="replace")
@@ -123,6 +157,15 @@ def http_request(method, url, headers=None, body=None, timeout=120, retries=3):
                 continue
             return e.code, text
         except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+            reason = getattr(e, "reason", e)
+            host = urllib.parse.urlsplit(url).netloc
+            if isinstance(reason, ssl.SSLError):  # retrying will not help
+                sys.exit(f"SSL error connecting to {host}: {reason}\n"
+                         "Fix: export your company's root certificate (e.g. Zscaler) as Base-64 "
+                         ".cer and set SSL_CA_BUNDLE to it in the .env, keep SSL_RELAX_STRICT=true.")
+            if isinstance(reason, socket.gaierror):  # DNS failure
+                sys.exit(f"Cannot resolve {host} ({reason}). Check the URL in the .env "
+                         "and that you are on the corporate network / VPN.")
             if attempt < retries:
                 log.warning("Network error on %s (%s) - retrying", url, e)
                 time.sleep(5 * attempt)
@@ -153,7 +196,10 @@ class RateLimiter:
 # --------------------------------------------------------------------------
 class SaviyntClient:
     def __init__(self):
-        self.base = cfg("SAVIYNT_URL", required=True).rstrip("/")
+        self.base = cfg("SAVIYNT_URL", required=True).strip().rstrip("/")
+        # accept https://tenant/ECM or https://tenant/ECM/ - the script adds /ECM itself
+        while self.base.lower().endswith("/ecm"):
+            self.base = self.base[:-4].rstrip("/")
         self.path = cfg("SAVIYNT_API_PATH", "api/v5").strip("/")
         self.username = cfg("SAVIYNT_USERNAME", required=True)
         self.password = cfg("SAVIYNT_PASSWORD", required=True)
