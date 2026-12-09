@@ -1,36 +1,34 @@
 """
-saviynt_flexera.py
-==================
-Saviynt EIC -> active users, their active accounts, and a per-user summary
-(with High / Low usage), optionally pushed to Flexera One SaaS.
+saviynt_analytics_flexera.py
+============================
+Saviynt analytics report -> Flexera One SaaS user assignments + user activities.
 
-Flow
-----
-1. Log in to Saviynt                      POST /ECM/api/login
-2. Get ACTIVE users (statuskey = 1)       POST /ECM/api/v5/getUser      (paged)
-3. Get ACTIVE accounts for those users    POST /ECM/api/v5/getAccounts
-      per_user : one call per username (paged)   - precise, slower
-      bulk     : all active accounts (paged), kept only if the
-                 username is in the active-user list      - fewer calls
-4. Join accounts to users on USERNAME (Saviynt's user key; not email)
-5. Per user: active_account_count, distinct_endpoint_count, active_endpoints,
-   usage_category = High / Low vs USAGE_THRESHOLD, on the basis set by
-   USAGE_BASIS (accounts | endpoints)
-6. Optional: upload the summary file to a Flexera SaaS data import
+  1. Log in to Saviynt                               POST /ECM/api/login
+  2. Pull the runtime analytics report, paged by 500  POST /ECM/api/v5/fetchRuntimeControlsDataV2
+  3. Build two Flexera files from it:
+       user assignments : unique_user_id (= username), email, names, country...,
+                          subscription_name = HIGH / LOW by "Total" vs USAGE_THRESHOLD
+       user activities  : unique_user_id, email, subscription_name,
+                          last_activity_date (= the report's "Today" column)
+  4. Push each file to its Flexera data import
+     (token -> request upload URL -> PUT CSV to blob -> trigger import)
 
-Output files (fixed names, overwritten every run):
-    saviynt_active_users.csv
-    saviynt_active_accounts.csv
-    saviynt_user_account_summary.csv
-    saviynt_flexera.log            (run log)
-
-Settings: saviynt_flexera.env next to this script.
+Settings: saviynt_analytics_flexera.env (same folder as this script).
 Standard library only - runs on the portable embeddable Python.
 
-Usage:
-    python saviynt_flexera.py              # full run (Flexera push only if FLEXERA_PUSH=true)
-    python saviynt_flexera.py --no-push    # never call Flexera
-    python saviynt_flexera.py --push-only  # upload the existing summary file only
+Usage
+    python saviynt_analytics_flexera.py              pull report, build files, push to Flexera
+    python saviynt_analytics_flexera.py --no-push    pull report, build files, do not push
+    python saviynt_analytics_flexera.py --from-raw   skip Saviynt, rebuild files from the saved report
+    python saviynt_analytics_flexera.py --push-only  only push the files already built
+
+Output (in OUTPUT_DIR, fixed names, overwritten each run):
+    saviynt_analytics_report.csv            raw report as returned by Saviynt
+    flexera_saviynt_user_assignments.csv    upload to the user assignments import
+    flexera_saviynt_user_activities.csv     upload to the user activities import
+    saviynt_excluded_users.csv              rows left out, with the reason
+    saviynt_first_response.json             raw first API response (for checking)
+    saviynt_analytics_flexera.log           run log
 """
 
 import argparse
@@ -45,104 +43,95 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections import deque
+from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-# Settings file: <script name>.env (e.g. Savient.env) if it exists, else saviynt_flexera.env
 _own_env = os.path.join(SCRIPT_DIR, os.path.splitext(os.path.basename(__file__))[0] + ".env")
-ENV_FILE = _own_env if os.path.exists(_own_env) else os.path.join(SCRIPT_DIR, "saviynt_flexera.env")
+ENV_FILE = _own_env if os.path.exists(_own_env) else os.path.join(SCRIPT_DIR, "saviynt_analytics_flexera.env")
 
-USERS_CSV = os.path.join(SCRIPT_DIR, "saviynt_active_users.csv")
-ACCOUNTS_CSV = os.path.join(SCRIPT_DIR, "saviynt_active_accounts.csv")
-SUMMARY_CSV = os.path.join(SCRIPT_DIR, "saviynt_user_account_summary.csv")
-LOG_FILE = os.path.join(SCRIPT_DIR, "saviynt_flexera.log")
-
-# Saviynt's default user attributes - always requested so the join key
-# and identity columns are never lost when USER_RESPONSE_FIELDS is set.
-CORE_USER_FIELDS = ["username", "email", "statuskey", "firstname", "lastname", "employeeid"]
-
-log = logging.getLogger("saviynt_flexera")
+FLEXERA_MAX_USER_ID = 50
+log = logging.getLogger("saviynt_analytics_flexera")
 
 
 # --------------------------------------------------------------------------
-# Config
+# Settings
 # --------------------------------------------------------------------------
 def load_env(path):
-    """Minimal .env reader: KEY=VALUE lines, # comments, optional quotes."""
     if not os.path.exists(path):
-        sys.exit(f"Config file not found: {path}")
-    with open(path, encoding="utf-8") as fh:
+        sys.exit(f"Settings file not found: {path}")
+    with open(path, encoding="utf-8-sig") as fh:
         for raw in fh:
             line = raw.strip()
             if not line or line.startswith("#") or "=" not in line:
                 continue
-            key, val = line.split("=", 1)
-            val = val.strip()
-            if len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
-                val = val[1:-1]
-            os.environ.setdefault(key.strip(), val)
+            k, v = line.split("=", 1)
+            v = v.strip()
+            if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+                v = v[1:-1]
+            os.environ.setdefault(k.strip(), v)
 
 
-def cfg(key, default=None, required=False):
-    val = os.environ.get(key, default)
-    if required and (val is None or str(val).strip() == ""):
-        sys.exit(f"Missing required setting in {os.path.basename(ENV_FILE)}: {key}")
-    return val
+def cfg(name, default="", required=False):
+    val = os.environ.get(name, default)
+    if required and not str(val).strip():
+        sys.exit(f"Missing setting in {os.path.basename(ENV_FILE)}: {name}")
+    return str(val).strip()
 
 
-def cfg_int(key, default):
+def cfg_int(name, default):
     try:
-        return int(str(cfg(key, default)).strip() or default)
+        return int(cfg(name, str(default)) or default)
     except ValueError:
-        sys.exit(f"{key} must be a whole number")
+        sys.exit(f"{name} must be a whole number")
 
 
-def cfg_bool(key, default="false"):
-    return str(cfg(key, default)).strip().lower() in ("1", "true", "yes", "y")
+def cfg_bool(name, default="false"):
+    return cfg(name, default).lower() in ("1", "true", "yes", "y")
 
 
-def cfg_list(key, default=""):
-    return [v.strip() for v in str(cfg(key, default)).split(",") if v.strip()]
+class Paths:
+    def __init__(self):
+        out = cfg("OUTPUT_DIR") or SCRIPT_DIR
+        out = os.path.expandvars(os.path.expanduser(out))
+        if not os.path.isabs(out):
+            out = os.path.join(SCRIPT_DIR, out)
+        os.makedirs(out, exist_ok=True)
+        self.dir = out
+        self.raw = os.path.join(out, "saviynt_analytics_report.csv")
+        self.assign = os.path.join(out, "flexera_saviynt_user_assignments.csv")
+        self.activity = os.path.join(out, "flexera_saviynt_user_activities.csv")
+        self.excluded = os.path.join(out, "saviynt_excluded_users.csv")
+        self.first_json = os.path.join(out, "saviynt_first_response.json")
+        self.log = os.path.join(out, "saviynt_analytics_flexera.log")
 
 
 # --------------------------------------------------------------------------
-# HTTP helpers
+# HTTP
 # --------------------------------------------------------------------------
-_SSL_CONTEXT = None
+_CTX = None
 
 
 def ssl_context():
-    """
-    Certificate verification stays ON. Two corporate-network adjustments:
-      - SSL_CA_BUNDLE: optional extra root certificate(s) (.pem/.crt), e.g. the
-        Zscaler root exported from the Windows certificate store.
-      - SSL_RELAX_STRICT (default true): Python 3.13+ turns on VERIFY_X509_STRICT,
-        which rejects TLS-inspection root certificates whose Basic Constraints
-        are not marked critical ("Basic Constraints of CA cert not marked
-        critical"). This switches off only that extra strictness; the chain,
-        hostname and expiry are still verified.
-    """
-    global _SSL_CONTEXT
-    if _SSL_CONTEXT is None:
-        ctx = ssl.create_default_context()  # on Windows this loads the Windows certificate store
-        bundle = str(cfg("SSL_CA_BUNDLE", "") or "").strip()
+    """Certificate verification stays on. Python 3.13+ strict mode rejects the corporate
+    TLS-inspection root ("Basic Constraints of CA cert not marked critical"), so only that
+    extra strictness is switched off."""
+    global _CTX
+    if _CTX is None:
+        ctx = ssl.create_default_context()
+        bundle = cfg("SSL_CA_BUNDLE")
         if bundle:
             if not os.path.isabs(bundle):
                 bundle = os.path.join(SCRIPT_DIR, bundle)
-            if not os.path.exists(bundle):
-                sys.exit(f"SSL_CA_BUNDLE file not found: {bundle}")
             ctx.load_verify_locations(cafile=bundle)
         if cfg_bool("SSL_RELAX_STRICT", "true") and hasattr(ssl, "VERIFY_X509_STRICT"):
             ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
-        _SSL_CONTEXT = ctx
-    return _SSL_CONTEXT
+        _CTX = ctx
+    return _CTX
 
 
-def http_request(method, url, headers=None, body=None, timeout=120, retries=3):
-    """Returns (status, text). Retries on 429 / 5xx / network errors."""
-    data = None
-    if body is not None:
-        data = body if isinstance(body, (bytes, bytearray)) else body.encode("utf-8")
+def http(method, url, headers=None, body=None, timeout=120, retries=3):
+    """Returns (status, text). Retries timeouts / 429 / 5xx."""
+    data = body if isinstance(body, (bytes, bytearray)) or body is None else body.encode("utf-8")
     for attempt in range(1, retries + 1):
         req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
         try:
@@ -151,378 +140,378 @@ def http_request(method, url, headers=None, body=None, timeout=120, retries=3):
         except urllib.error.HTTPError as e:
             text = e.read().decode("utf-8", errors="replace")
             if e.code in (429, 500, 502, 503, 504) and attempt < retries:
-                wait = 60 * attempt if e.code == 429 else 5 * attempt
-                log.warning("HTTP %s from %s - retry in %ss", e.code, url, wait)
+                wait = 60 * attempt
+                log.warning("HTTP %s - retrying in %ss (attempt %s/%s)", e.code, wait, attempt, retries)
                 time.sleep(wait)
                 continue
             return e.code, text
-        except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
+        except (urllib.error.URLError, TimeoutError, socket.timeout, ConnectionError) as e:
             reason = getattr(e, "reason", e)
             host = urllib.parse.urlsplit(url).netloc
-            if isinstance(reason, ssl.SSLError):  # retrying will not help
-                sys.exit(f"SSL error connecting to {host}: {reason}\n"
-                         "Fix: export your company's root certificate (e.g. Zscaler) as Base-64 "
-                         ".cer and set SSL_CA_BUNDLE to it in the .env, keep SSL_RELAX_STRICT=true.")
-            if isinstance(reason, socket.gaierror):  # DNS failure
-                sys.exit(f"Cannot resolve {host} ({reason}). Check the URL in the .env "
-                         "and that you are on the corporate network / VPN.")
+            if isinstance(reason, ssl.SSLError):
+                sys.exit(f"SSL error connecting to {host}: {reason}\nSet SSL_CA_BUNDLE to your company "
+                         "root certificate (Base-64 .cer) and keep SSL_RELAX_STRICT=true.")
+            if isinstance(reason, socket.gaierror):
+                sys.exit(f"Cannot resolve {host} ({reason}). Check the URL and VPN.")
             if attempt < retries:
-                log.warning("Network error on %s (%s) - retrying", url, e)
-                time.sleep(5 * attempt)
+                wait = 30 * attempt
+                log.warning("Network/timeout error on %s (%s) - retrying in %ss", host, reason, wait)
+                time.sleep(wait)
                 continue
             raise
     return 0, ""
 
 
-class RateLimiter:
-    """At most `max_calls` per `window` seconds (Saviynt WAF: 5000 / IP / 5 min)."""
-
-    def __init__(self, max_calls, window=300):
-        self.max_calls, self.window, self.calls = max_calls, window, deque()
-
-    def wait(self):
-        now = time.monotonic()
-        while self.calls and now - self.calls[0] > self.window:
-            self.calls.popleft()
-        if len(self.calls) >= self.max_calls:
-            pause = self.window - (now - self.calls[0]) + 0.5
-            log.info("Rate limit reached - pausing %.0fs to stay under the Saviynt WAF limit", pause)
-            time.sleep(max(pause, 0))
-        self.calls.append(time.monotonic())
-
-
 # --------------------------------------------------------------------------
-# Saviynt client
+# Step 1-2: Saviynt analytics report
 # --------------------------------------------------------------------------
-class SaviyntClient:
-    def __init__(self):
-        self.base = cfg("SAVIYNT_URL", required=True).strip().rstrip("/")
-        # accept https://tenant/ECM or https://tenant/ECM/ - the script adds /ECM itself
-        while self.base.lower().endswith("/ecm"):
-            self.base = self.base[:-4].rstrip("/")
-        self.path = cfg("SAVIYNT_API_PATH", "api/v5").strip("/")
-        self.username = cfg("SAVIYNT_USERNAME", required=True)
-        self.password = cfg("SAVIYNT_PASSWORD", required=True)
-        self.page_size = cfg_int("SAVIYNT_PAGE_SIZE", "500")
-        self.limiter = RateLimiter(cfg_int("SAVIYNT_MAX_CALLS_PER_5MIN", "4000"))
-        self.token = None
-        self.calls = 0
+def cell(v):
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, ensure_ascii=False)
+    return "" if v is None else v
 
-    def login(self):
-        self.limiter.wait()
-        status, text = http_request(
-            "POST", f"{self.base}/ECM/api/login", {"Content-Type": "application/json"},
-            json.dumps({"username": self.username, "password": self.password}))
-        if status != 200:
-            sys.exit(f"Saviynt login failed (HTTP {status}): {text[:300]}")
-        self.token = json.loads(text)["access_token"]
-        log.info("Saviynt login OK")
 
-    def post(self, api_name, payload):
-        if not self.token:
-            self.login()
-        url = f"{self.base}/ECM/{self.path}/{api_name}"
-        for _ in range(2):
-            self.limiter.wait()
-            self.calls += 1
-            status, text = http_request(
-                "POST", url,
-                {"Authorization": f"Bearer {self.token}", "Content-Type": "application/json"},
-                json.dumps(payload))
-            if status == 401:  # token lasts 1 hour - log in again once
-                log.info("Saviynt token expired - logging in again")
-                self.login()
-                continue
-            if status != 200:
-                raise RuntimeError(f"{api_name} HTTP {status}: {text[:400]}")
-            return json.loads(text)
-        raise RuntimeError(f"{api_name}: still unauthorised after re-login")
+def extract_rows(resp):
+    for k in ("results", "result", "data", "Results"):
+        rows = resp.get(k)
+        if isinstance(rows, list):
+            return rows
+        if isinstance(rows, dict):
+            return [rows]
+    return None
 
-    # ---- step 2: active users ----
-    def get_active_users(self):
-        payload_base = {"filtercriteria": {"statuskey": "1"}}
-        extra = cfg_list("USER_RESPONSE_FIELDS", "")
-        if extra:  # blank -> omit, Saviynt returns its defaults
-            fields = CORE_USER_FIELDS + [f for f in extra if f.lower() not in CORE_USER_FIELDS]
-            payload_base["responsefields"] = fields
-        limit = cfg_int("SAVIYNT_USER_LIMIT", "0")
 
-        users, offset = [], 0
+def fetch_report(paths):
+    base = cfg("SAVIYNT_URL", required=True).rstrip("/")
+    while base.lower().endswith("/ecm"):
+        base = base[:-4].rstrip("/")
+    api_path = cfg("SAVIYNT_API_PATH", "api/v5").strip("/")
+    user, pwd = cfg("SAVIYNT_USERNAME", required=True), cfg("SAVIYNT_PASSWORD", required=True)
+    report = cfg("ANALYTICS_NAME", required=True)
+    page_size = cfg_int("PAGE_SIZE", 500)
+    timeout = cfg_int("REQUEST_TIMEOUT_SECONDS", 900)
+    retries = cfg_int("RETRIES", 3)
+    max_pages = cfg_int("MAX_PAGES", 0)
+    start_offset = cfg_int("START_OFFSET", 0)
+
+    state = {"token": None, "at": 0.0}
+
+    def login():
+        s, t = http("POST", f"{base}/ECM/api/login", {"Content-Type": "application/json"},
+                    json.dumps({"username": user, "password": pwd}), 120, retries)
+        if s != 200:
+            sys.exit(f"Saviynt login failed (HTTP {s}): {t[:300]}")
+        state["token"], state["at"] = json.loads(t)["access_token"], time.time()
+
+    login()
+    log.info("Saviynt login OK as %s", user)
+    url = f"{base}/ECM/{api_path}/fetchRuntimeControlsDataV2"
+    log.info("Report '%s' from %s", report, url)
+
+    append = start_offset > 0 and os.path.exists(paths.raw)
+    fh = open(paths.raw, "a" if append else "w", newline="",
+              encoding="utf-8" if append else "utf-8-sig")
+    writer, columns = None, None
+    if append:
+        with open(paths.raw, encoding="utf-8-sig") as rf:
+            columns = next(csv.reader(rf), None)
+        if columns:
+            writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
+        log.info("Resuming from offset %s, appending to the existing report file", start_offset)
+
+    offset, page_no, saved, total = start_offset, 0, 0, 0
+    started = time.time()
+    try:
         while True:
-            payload = {**payload_base, "max": str(self.page_size), "offset": str(offset)}
-            resp = self.post("getUser", payload)
-            batch = resp.get("userlist") or resp.get("userdetails") or []
-            if isinstance(batch, dict):
-                batch = [batch]
-            total = int(resp.get("totalcount") or resp.get("total") or 0)
-            users.extend(batch)
-            offset += len(batch)
-            log.info("getUser offset=%s: +%s users (running %s, total %s)",
-                     offset - len(batch), len(batch), len(users), total or "?")
-            if limit and len(users) >= limit:
-                log.info("SAVIYNT_USER_LIMIT=%s reached - test run", limit)
-                return users[:limit]
-            if not batch or len(batch) < self.page_size or (total and offset >= total):
-                return users
+            if time.time() - state["at"] > 50 * 60:  # token lasts 60 min
+                login()
+                log.info("Saviynt token refreshed")
+            payload = {"analyticsname": report, "offset": str(offset), "max": str(page_size)}
+            t0 = time.time()
+            hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {state['token']}"}
+            s, text = http("POST", url, hdr, json.dumps(payload), timeout, retries)
+            if s == 401:
+                login()
+                hdr["Authorization"] = f"Bearer {state['token']}"
+                s, text = http("POST", url, hdr, json.dumps(payload), timeout, retries)
+            if s != 200:
+                sys.exit(f"Report call failed at offset {offset} (HTTP {s}): {text[:500]}")
 
-    # ---- step 3: accounts (one page) ----
-    def get_accounts_page(self, offset, username=None, account_query=""):
-        payload = {"max": str(self.page_size), "offset": str(offset)}
-        if username:
-            payload["username"] = username
-        if account_query:
-            payload["accountQuery"] = account_query
-        resp = self.post("getAccounts", payload)
-        batch = resp.get("Accountdetails") or []
-        if isinstance(batch, dict):
-            batch = [batch]
-        return batch, int(resp.get("total") or 0)
+            resp = json.loads(text)
+            if page_no == 0:
+                with open(paths.first_json, "w", encoding="utf-8") as jf:
+                    json.dump(resp, jf, indent=2, ensure_ascii=False)
+            rows = extract_rows(resp)
+            if rows is None:
+                sys.exit(f"No rows in the response (keys: {list(resp.keys())}). "
+                         f"Message: {resp.get('msg') or resp.get('message') or ''}")
+            total = int(resp.get("totalcount") or resp.get("totalCount") or resp.get("total") or total or 0)
+
+            if rows and writer is None:
+                columns = list(rows[0].keys())
+                writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
+                writer.writeheader()
+                log.info("Report columns: %s", ", ".join(columns))
+            if rows:
+                writer.writerows({k: cell(r.get(k)) for k in columns} for r in rows)
+                fh.flush()
+
+            saved += len(rows)
+            offset += len(rows)
+            page_no += 1
+            log.info("Page %s: offset %s -> %s rows in %.0fs | %s%s", page_no, offset - len(rows),
+                     len(rows), time.time() - t0, offset, f" of {total}" if total else "")
+            if not rows or (total and offset >= total) or (not total and len(rows) < page_size):
+                break
+            if max_pages and page_no >= max_pages:
+                log.info("MAX_PAGES=%s reached - test run", max_pages)
+                break
+    except SystemExit:
+        log.error("Stopped at offset %s. To resume, set START_OFFSET=%s in the .env", offset, offset)
+        raise
+    except KeyboardInterrupt:
+        log.warning("Stopped by user. To resume, set START_OFFSET=%s in the .env", offset)
+        raise
+    finally:
+        fh.close()
+    log.info("Report saved: %s rows this run -> %s (%.1f min)", saved, paths.raw,
+             (time.time() - started) / 60)
 
 
 # --------------------------------------------------------------------------
-# Helpers
+# Step 3: Flexera files
 # --------------------------------------------------------------------------
-def key(value):
-    """Normalised join key."""
-    return str(value or "").strip().lower()
+DATE_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S.%f",
+                "%Y-%m-%dT%H:%M:%S.%f", "%Y-%m-%d", "%m/%d/%Y %H:%M:%S", "%m/%d/%Y %H:%M",
+                "%m/%d/%Y", "%d-%m-%Y %H:%M:%S", "%d-%m-%Y", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y")
 
 
-def flat(value):
-    """CSV-safe cell: nested objects become JSON text."""
-    if isinstance(value, (dict, list)):
-        return json.dumps(value, ensure_ascii=False)
-    return "" if value is None else value
+def parse_date(value):
+    s = str(value or "").strip()
+    if not s or s.lower() == "null":
+        return None
+    if s.isdigit() and len(s) >= 12:  # epoch milliseconds
+        try:
+            return datetime.fromtimestamp(int(s) / 1000)
+        except (ValueError, OSError):
+            return None
+    s = s.replace("Z", "")
+    if "+" in s[10:]:
+        s = s[: 10 + s[10:].index("+")]
+    for fmt in DATE_FORMATS:
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
 
 
-def ordered_columns(records, first):
-    cols, seen = [], set()
-    for c in first:
-        cols.append(c); seen.add(c.lower())
-    for r in records:
-        for k in r:
-            if k.lower() not in seen:
-                cols.append(k); seen.add(k.lower())
-    return cols
-
-
-def pick(record, field):
-    """Case-insensitive field lookup."""
-    if field in record:
-        return record[field]
-    lower = field.lower()
-    for k, v in record.items():
-        if k.lower() == lower:
-            return v
+def get(row, col):
+    """Case/space-insensitive column lookup."""
+    if not col:
+        return ""
+    if col in row:
+        return str(row[col] or "").strip()
+    norm = col.replace(" ", "").lower()
+    for k, v in row.items():
+        if k and k.replace(" ", "").lower() == norm:
+            return str(v or "").strip()
     return ""
 
 
-# --------------------------------------------------------------------------
-# Pipeline
-# --------------------------------------------------------------------------
-def write_users_file(users):
-    # keep only active (in case the filter was not honoured) and with a username
-    active, skipped = [], 0
-    for u in users:
-        if str(pick(u, "statuskey")).strip() not in ("1", "1.0", "Active", "active") or not key(pick(u, "username")):
-            skipped += 1
-            continue
-        active.append(u)
-    if skipped:
-        log.warning("Dropped %s user rows that were not active or had no username", skipped)
-    cols = ordered_columns(active, CORE_USER_FIELDS)
-    with open(USERS_CSV, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(cols)
-        for u in active:
-            w.writerow([flat(pick(u, c)) for c in cols])
-    log.info("File 1: %s active users -> %s", len(active), os.path.basename(USERS_CSV))
-    return active
+def build_flexera_files(paths):
+    if not os.path.exists(paths.raw):
+        sys.exit(f"Report file not found: {paths.raw} - run without --from-raw first")
 
+    c_user = cfg("COL_USERNAME", "username")
+    c_email = cfg("COL_EMAIL", "email")
+    c_first = cfg("COL_FIRSTNAME", "firstname")
+    c_last = cfg("COL_LASTNAME", "lastname")
+    c_country = cfg("COL_COUNTRY", "country")
+    c_country_name = cfg("COL_COUNTRY_NAME", "customproperty4")
+    c_emptype = cfg("COL_EMPLOYEE_TYPE", "employeetype")
+    c_total = cfg("COL_TOTAL", "Total")
+    c_status = cfg("COL_USER_STATUS", "User Status")
+    c_today = cfg("COL_ACTIVITY_DATE", "Today")
 
-def collect_accounts(client, users):
-    """Fetch active accounts, stream them to File 2, return per-user aggregates."""
-    mode = cfg("ACCOUNT_FETCH_MODE", "per_user").strip().lower()
-    active_status = {s.lower() for s in cfg_list("ACTIVE_ACCOUNT_STATUSES", "1,Active,Manually Provisioned")}
-    account_query = cfg("ACCOUNT_QUERY", "").strip()
-    out_fields = cfg_list("ACCOUNT_OUTPUT_FIELDS",
-                          "username,endpoint,securitysystem,name,accountID,accountKey,accounttype,"
-                          "status,lastlogondate,createdon,updatedate")
-    # username (as in File 1) for every active user
-    user_keys = {key(pick(u, "username")): str(pick(u, "username")).strip() for u in users}
+    threshold = cfg_int("USAGE_THRESHOLD", 5)
+    high, low = cfg("HIGH_SUBSCRIPTION_NAME", "High"), cfg("LOW_SUBSCRIPTION_NAME", "Low")
+    date_fmt = cfg("ACTIVITY_DATE_FORMAT", "%Y-%m-%d")
+    active_values = {v.strip().lower() for v in cfg("ACTIVE_STATUS_VALUES", "1,Active").split(",") if v.strip()}
+    exclude_bad_email = cfg_bool("EXCLUDE_INVALID_EMAILS", "true")
 
-    agg = {k: {"accounts": 0, "endpoints": set(), "lookup": "OK"} for k in user_keys}
-    written = 0
+    with open(paths.raw, newline="", encoding="utf-8-sig") as fh:
+        rows = list(csv.DictReader(fh))
+    log.info("Building Flexera files from %s report rows", len(rows))
+    if rows:
+        present = {k.replace(" ", "").lower() for k in rows[0].keys() if k}
+        for setting, col in (("COL_USERNAME", c_user), ("COL_EMAIL", c_email),
+                             ("COL_TOTAL", c_total), ("COL_ACTIVITY_DATE", c_today)):
+            if col.replace(" ", "").lower() not in present:
+                log.warning("%s='%s' is not a report column. Report columns: %s",
+                            setting, col, ", ".join(rows[0].keys()))
 
-    fh = open(ACCOUNTS_CSV, "w", newline="", encoding="utf-8")
-    w = csv.writer(fh)
-    w.writerow(out_fields)
+    assign_cols = ["unique_user_id", "username", "email", "firstname", "lastname",
+                   "subscription_name", "total_accounts", "country", "country_name",
+                   "employee_type", "user_status"]
+    activity_cols = ["unique_user_id", "email", "subscription_name", "last_activity_date"]
 
-    def handle(acc, owner_key):
-        nonlocal written
-        if str(pick(acc, "status")).strip().lower() not in active_status:
-            return
-        if owner_key not in agg:  # bulk mode: account of a non-active / unknown user
-            return
-        if not key(pick(acc, "username")):
-            acc = {**acc, "username": user_keys[owner_key]}
-        agg[owner_key]["accounts"] += 1
-        endpoint = str(pick(acc, "endpoint") or "").strip()
-        if endpoint:
-            agg[owner_key]["endpoints"].add(endpoint)
-        w.writerow([flat(pick(acc, c)) for c in out_fields])
-        written += 1
-
-    try:
-        if mode == "per_user":
-            est = len(user_keys) / max(cfg_int("SAVIYNT_MAX_CALLS_PER_5MIN", "4000"), 1) * 5
-            log.info("Accounts: per_user mode, %s users (~%.0f min minimum at the rate limit)",
-                     len(user_keys), est)
-            for i, (k, username) in enumerate(user_keys.items(), 1):
-                offset = 0
-                try:
-                    while True:
-                        batch, total = client.get_accounts_page(offset, username, account_query)
-                        for acc in batch:
-                            handle(acc, k)
-                        offset += len(batch)
-                        if not batch or len(batch) < client.page_size or (total and offset >= total):
-                            break
-                except (RuntimeError, OSError) as e:
-                    agg[k]["lookup"] = "FAILED"
-                    log.warning("Accounts lookup failed for %s: %s", username, e)
-                if i % 1000 == 0:
-                    log.info("  %s / %s users done, %s active accounts so far", i, len(user_keys), written)
-
-        elif mode == "bulk":
-            if not account_query:
-                account_query = "acc.status='1'"
-                log.warning("Bulk mode with no ACCOUNT_QUERY - using %s "
-                            "(other active statuses such as Manually Provisioned are not pulled)",
-                            account_query)
-            log.info("Accounts: bulk mode, accountQuery = %s", account_query)
-            offset, page_no = 0, 0
-            while True:
-                batch, total = client.get_accounts_page(offset, None, account_query)
-                for acc in batch:
-                    # an account can list more than one owner username, comma-separated
-                    for owner in str(pick(acc, "username") or "").split(","):
-                        if key(owner) in agg:
-                            handle(acc, key(owner))
-                offset += len(batch)
-                page_no += 1
-                if page_no % 50 == 0:
-                    log.info("  bulk offset %s of %s, %s matched active accounts", offset, total or "?", written)
-                if not batch or len(batch) < client.page_size or (total and offset >= total):
-                    break
-        else:
-            sys.exit("ACCOUNT_FETCH_MODE must be per_user or bulk")
-    finally:
-        fh.close()
-
-    failed = sum(1 for a in agg.values() if a["lookup"] == "FAILED")
-    log.info("File 2: %s active accounts -> %s", written, os.path.basename(ACCOUNTS_CSV))
-    if failed:
-        log.warning("%s users had failed account lookups (marked FAILED in the summary)", failed)
-    return agg
-
-
-def write_summary_file(users, agg):
-    basis = cfg("USAGE_BASIS", "accounts").strip().lower()
-    if basis not in ("accounts", "endpoints"):
-        sys.exit("USAGE_BASIS must be accounts or endpoints")
-    threshold = cfg_int("USAGE_THRESHOLD", "5")
-    high, low = cfg("HIGH_USAGE_LABEL", "High Usage"), cfg("LOW_USAGE_LABEL", "Low Usage")
-
-    cols = ordered_columns(users, CORE_USER_FIELDS) + [
-        "active_account_count", "distinct_endpoint_count", "active_endpoints",
-        "usage_basis", "usage_threshold", "usage_category", "account_lookup_status"]
+    assignments, activities, excluded, seen = [], [], [], set()
     counts = {high: 0, low: 0}
-    with open(SUMMARY_CSV, "w", newline="", encoding="utf-8") as fh:
-        w = csv.writer(fh)
-        w.writerow(cols)
-        n_user_cols = len(cols) - 7
-        for u in users:
-            a = agg.get(key(pick(u, "username")), {"accounts": 0, "endpoints": set(), "lookup": "OK"})
-            n_acc, n_ep = a["accounts"], len(a["endpoints"])
-            measure = n_acc if basis == "accounts" else n_ep
-            category = high if measure >= threshold else low
-            counts[category] += 1
-            w.writerow([flat(pick(u, c)) for c in cols[:n_user_cols]] + [
-                n_acc, n_ep, "; ".join(sorted(a["endpoints"])),
-                basis, threshold, category, a["lookup"]])
-    log.info("File 3: %s users -> %s  (%s: %s, %s: %s; basis=%s, threshold=%s)",
-             len(users), os.path.basename(SUMMARY_CSV), high, counts[high], low, counts[low],
-             basis, threshold)
+    for r in rows:
+        uid = get(r, c_user)
+        email = get(r, c_email)
+        status = get(r, c_status)
+        total_raw = get(r, c_total)
+        reason = None
+        try:
+            total = int(float(total_raw)) if total_raw else 0
+        except ValueError:
+            total = 0
+        if not uid:
+            reason = "missing username"
+        elif len(uid) > FLEXERA_MAX_USER_ID:
+            reason = f"username longer than {FLEXERA_MAX_USER_ID} characters"
+        elif status and active_values and status.lower() not in active_values:
+            reason = f"user status '{status}' not active"
+        elif exclude_bad_email and "@" not in email:
+            reason = "missing or invalid email"
+        elif uid.lower() in seen:
+            reason = "duplicate username"
+        if reason:
+            excluded.append({**r, "exclusion_reason": reason})
+            continue
+        seen.add(uid.lower())
+
+        sub = high if total >= threshold else low
+        counts[sub] += 1
+        assignments.append({
+            "unique_user_id": uid, "username": uid, "email": email,
+            "firstname": get(r, c_first), "lastname": get(r, c_last),
+            "subscription_name": sub, "total_accounts": total,
+            "country": get(r, c_country), "country_name": get(r, c_country_name),
+            "employee_type": get(r, c_emptype), "user_status": status,
+        })
+        raw_date = get(r, c_today)
+        d = parse_date(raw_date)
+        act_date = d.strftime(date_fmt) if d else raw_date
+        if act_date:
+            activities.append({"unique_user_id": uid, "email": email,
+                               "subscription_name": sub, "last_activity_date": act_date})
+
+    # Flexera files: plain UTF-8 (no Excel byte-order mark) so the header row stays clean
+    for path, cols, data in ((paths.assign, assign_cols, assignments),
+                             (paths.activity, activity_cols, activities)):
+        with open(path, "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=cols)
+            w.writeheader()
+            w.writerows(data)
+    ex_cols = list(rows[0].keys()) + ["exclusion_reason"] if rows else ["exclusion_reason"]
+    with open(paths.excluded, "w", newline="", encoding="utf-8-sig") as fh:
+        w = csv.DictWriter(fh, fieldnames=ex_cols, extrasaction="ignore")
+        w.writeheader()
+        w.writerows(excluded)
+
+    log.info("User assignments: %s (%s: %s, %s: %s; threshold Total >= %s) -> %s",
+             len(assignments), high, counts[high], low, counts[low], threshold,
+             os.path.basename(paths.assign))
+    log.info("User activities:  %s -> %s", len(activities), os.path.basename(paths.activity))
+    log.info("Excluded:         %s -> %s", len(excluded), os.path.basename(paths.excluded))
+    if assignments and len(activities) < len(assignments):
+        log.warning("%s users had no '%s' value, so they are not in the activities file",
+                    len(assignments) - len(activities), c_today)
 
 
 # --------------------------------------------------------------------------
-# Optional Flexera push (request upload URL -> PUT blob -> trigger import)
+# Step 4: Flexera push
 # --------------------------------------------------------------------------
-def push_to_flexera(csv_path):
-    region = cfg("FLEXERA_REGION", "")
-    base = cfg("FLEXERA_API_BASE", "") or (f"https://{region}.snowsoftware.io" if region else "")
-    if not base:
-        sys.exit("Set FLEXERA_API_BASE or FLEXERA_REGION to push to Flexera")
-    base = base.rstrip("/")
-    token_url = cfg("FLEXERA_TOKEN_URL", "") or f"{base}/idp/api/connect/token"
-    config_id = cfg("FLEXERA_CONFIG_ID", required=True)
+class Flexera:
+    def __init__(self):
+        region = cfg("FLEXERA_REGION")
+        self.base = (cfg("FLEXERA_API_BASE") or (f"https://{region}.snowsoftware.io" if region else "")).rstrip("/")
+        if not self.base:
+            sys.exit("Set FLEXERA_API_BASE or FLEXERA_REGION in the .env")
+        self.token_url = cfg("FLEXERA_TOKEN_URL") or f"{self.base}/idp/api/connect/token"
+        s, t = http("POST", self.token_url, {"Content-Type": "application/x-www-form-urlencoded"},
+                    urllib.parse.urlencode({"grant_type": "client_credentials",
+                                            "client_id": cfg("FLEXERA_CLIENT_ID", required=True),
+                                            "client_secret": cfg("FLEXERA_CLIENT_SECRET", required=True)}))
+        if s != 200:
+            sys.exit(f"Flexera token request failed (HTTP {s}): {t[:300]}")
+        self.auth = {"Authorization": f"Bearer {json.loads(t)['access_token']}"}
+        log.info("Flexera token OK")
 
-    status, text = http_request(
-        "POST", token_url, {"Content-Type": "application/x-www-form-urlencoded"},
-        urllib.parse.urlencode({"grant_type": "client_credentials",
-                                "client_id": cfg("FLEXERA_CLIENT_ID", required=True),
-                                "client_secret": cfg("FLEXERA_CLIENT_SECRET", required=True)}))
-    if status != 200:
-        sys.exit(f"Flexera token request failed (HTTP {status}): {text[:300]}")
-    auth = {"Authorization": f"Bearer {json.loads(text)['access_token']}"}
+    def push(self, path, config_id, label):
+        if not os.path.exists(path):
+            sys.exit(f"{label}: file not found {path}")
+        s, t = http("POST", f"{self.base}/api/saas/import/v1/uploads",
+                    {**self.auth, "Content-Type": "application/json"}, "{}")
+        if s not in (200, 201):
+            sys.exit(f"{label}: upload URL request failed (HTTP {s}): {t[:300]}")
+        up = json.loads(t)
+        upload_url, file_id = up.get("url") or up.get("uploadUrl"), up.get("fileId") or up.get("id")
+        if not upload_url or not file_id:
+            sys.exit(f"{label}: unexpected upload response: {t[:300]}")
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if data.startswith(b"\xef\xbb\xbf"):
+            data = data[3:]
+        s, t = http("PUT", upload_url, {"x-ms-blob-type": "BlockBlob", "Content-Type": "text/csv"}, data,
+                    timeout=600)
+        if s not in (200, 201):
+            sys.exit(f"{label}: file upload failed (HTTP {s}): {t[:300]}")
+        s, t = http("POST", f"{self.base}/api/saas/import/v1/configs/{config_id}/records/import",
+                    {**self.auth, "Content-Type": "application/json"}, json.dumps({"fileId": file_id}))
+        if s not in (200, 201, 202):
+            sys.exit(f"{label}: import trigger failed (HTTP {s}): {t[:300]}")
+        log.info("%s: import triggered (fileId %s) %s", label, file_id, t[:200])
 
-    status, text = http_request("POST", f"{base}/api/saas/import/v1/uploads",
-                                {**auth, "Content-Type": "application/json"}, "{}")
-    if status not in (200, 201):
-        sys.exit(f"Flexera upload URL request failed (HTTP {status}): {text[:300]}")
-    up = json.loads(text)
-    upload_url, file_id = up.get("url") or up.get("uploadUrl"), up.get("fileId") or up.get("id")
-    if not upload_url or not file_id:
-        sys.exit(f"Unexpected Flexera upload response: {text[:300]}")
 
-    with open(csv_path, "rb") as fh:
-        status, text = http_request("PUT", upload_url,
-                                    {"x-ms-blob-type": "BlockBlob", "Content-Type": "text/csv"}, fh.read())
-    if status not in (200, 201):
-        sys.exit(f"Flexera blob upload failed (HTTP {status}): {text[:300]}")
-
-    status, text = http_request("POST", f"{base}/api/saas/import/v1/configs/{config_id}/records/import",
-                                {**auth, "Content-Type": "application/json"},
-                                json.dumps({"fileId": file_id}))
-    if status not in (200, 201, 202):
-        sys.exit(f"Flexera import trigger failed (HTTP {status}): {text[:300]}")
-    log.info("Flexera import triggered for %s (fileId %s)", os.path.basename(csv_path), file_id)
+def push_all(paths):
+    assign_cfg, activity_cfg = cfg("FLEXERA_ASSIGNMENTS_CONFIG_ID"), cfg("FLEXERA_ACTIVITIES_CONFIG_ID")
+    if not assign_cfg and not activity_cfg:
+        sys.exit("Set FLEXERA_ASSIGNMENTS_CONFIG_ID and/or FLEXERA_ACTIVITIES_CONFIG_ID in the .env")
+    fx = Flexera()
+    if assign_cfg:
+        fx.push(paths.assign, assign_cfg, "User assignments")
+    if activity_cfg:
+        fx.push(paths.activity, activity_cfg, "User activities")
 
 
 # --------------------------------------------------------------------------
 def main():
-    ap = argparse.ArgumentParser(description="Saviynt active users / accounts -> summary (-> Flexera)")
-    ap.add_argument("--no-push", action="store_true", help="never call Flexera")
-    ap.add_argument("--push-only", action="store_true", help="upload the existing summary file only")
+    ap = argparse.ArgumentParser(description="Saviynt analytics report -> Flexera One SaaS")
+    ap.add_argument("--no-push", action="store_true", help="build the files, do not push to Flexera")
+    ap.add_argument("--from-raw", action="store_true", help="skip Saviynt; rebuild files from the saved report")
+    ap.add_argument("--push-only", action="store_true", help="only push the files already built")
     args = ap.parse_args()
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-7s %(message)s",
-                        handlers=[logging.FileHandler(LOG_FILE, mode="w", encoding="utf-8"),
-                                  logging.StreamHandler(sys.stdout)])
     load_env(ENV_FILE)
-    started = time.time()
+    paths = Paths()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s  %(levelname)-7s %(message)s",
+                        handlers=[logging.FileHandler(paths.log, mode="w", encoding="utf-8"),
+                                  logging.StreamHandler(sys.stdout)])
+    log.info("Settings: %s | Output folder: %s", ENV_FILE, paths.dir)
 
     if not args.push_only:
-        client = SaviyntClient()
-        users = write_users_file(client.get_active_users())
-        agg = collect_accounts(client, users)
-        write_summary_file(users, agg)
-        log.info("Saviynt API calls: %s | elapsed %.1f min", client.calls, (time.time() - started) / 60)
+        if not args.from_raw:
+            fetch_report(paths)
+        build_flexera_files(paths)
 
-    if args.push_only or (cfg_bool("FLEXERA_PUSH") and not args.no_push):
-        push_to_flexera(SUMMARY_CSV)
+    if args.no_push:
+        log.info("--no-push: files built, Flexera not called")
+    elif args.push_only or cfg_bool("FLEXERA_PUSH", "false"):
+        if cfg_int("MAX_PAGES", 0) and not args.push_only:
+            log.warning("MAX_PAGES is set - this is a partial report; pushing only part of the users")
+        push_all(paths)
+    else:
+        log.info("FLEXERA_PUSH=false: files built, Flexera not called")
     log.info("Done")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except PermissionError as e:
+        sys.exit(f"\nCannot write {getattr(e, 'filename', '') or 'an output file'} - it is open in "
+                 "another program (usually Excel). Close it and run again.")
