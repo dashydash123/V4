@@ -29,6 +29,7 @@ Output (in OUTPUT_DIR, fixed names, overwritten each run):
     saviynt_excluded_users.csv              rows left out, with the reason
     saviynt_first_response.json             raw first API response (for checking)
     saviynt_analytics_flexera.log           run log
+    saviynt_report_pages (folder)           pages saved during a run (for resume); removed when complete
 """
 
 import argparse
@@ -39,10 +40,12 @@ import os
 import socket
 import ssl
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -181,101 +184,220 @@ def extract_rows(resp):
     return None
 
 
-def fetch_report(paths):
-    base = cfg("SAVIYNT_URL", required=True).rstrip("/")
-    while base.lower().endswith("/ecm"):
-        base = base[:-4].rstrip("/")
-    api_path = cfg("SAVIYNT_API_PATH", "api/v5").strip("/")
-    user, pwd = cfg("SAVIYNT_USERNAME", required=True), cfg("SAVIYNT_PASSWORD", required=True)
-    report = cfg("ANALYTICS_NAME", required=True)
-    page_size = cfg_int("PAGE_SIZE", 500)
-    timeout = cfg_int("REQUEST_TIMEOUT_SECONDS", 900)
-    retries = cfg_int("RETRIES", 3)
-    max_pages = cfg_int("MAX_PAGES", 0)
-    start_offset = cfg_int("START_OFFSET", 0)
+class SaviyntReport:
+    """Thread-safe client for the runtime analytics report (shared token, auto re-login)."""
 
-    state = {"token": None, "at": 0.0}
+    def __init__(self):
+        base = cfg("SAVIYNT_URL", required=True).rstrip("/")
+        while base.lower().endswith("/ecm"):
+            base = base[:-4].rstrip("/")
+        self.base = base
+        self.url = f"{base}/ECM/{cfg('SAVIYNT_API_PATH', 'api/v5').strip('/')}/fetchRuntimeControlsDataV2"
+        self.user = cfg("SAVIYNT_USERNAME", required=True)
+        self.pwd = cfg("SAVIYNT_PASSWORD", required=True)
+        self.report = cfg("ANALYTICS_NAME", required=True)
+        self.timeout = cfg_int("REQUEST_TIMEOUT_SECONDS", 900)
+        self.retries = cfg_int("RETRIES", 3)
+        self.lock = threading.Lock()
+        self.token, self.token_at = None, 0.0
+        self.login()
 
-    def login():
-        s, t = http("POST", f"{base}/ECM/api/login", {"Content-Type": "application/json"},
-                    json.dumps({"username": user, "password": pwd}), 120, retries)
+    def login(self):
+        s, t = http("POST", f"{self.base}/ECM/api/login", {"Content-Type": "application/json"},
+                    json.dumps({"username": self.user, "password": self.pwd}), 120, self.retries)
         if s != 200:
-            sys.exit(f"Saviynt login failed (HTTP {s}): {t[:300]}")
-        state["token"], state["at"] = json.loads(t)["access_token"], time.time()
+            raise RuntimeError(f"Saviynt login failed (HTTP {s}): {t[:300]}")
+        self.token, self.token_at = json.loads(t)["access_token"], time.time()
 
-    login()
-    log.info("Saviynt login OK as %s", user)
-    url = f"{base}/ECM/{api_path}/fetchRuntimeControlsDataV2"
-    log.info("Report '%s' from %s", report, url)
-
-    append = start_offset > 0 and os.path.exists(paths.raw)
-    fh = open(paths.raw, "a" if append else "w", newline="",
-              encoding="utf-8" if append else "utf-8-sig")
-    writer, columns = None, None
-    if append:
-        with open(paths.raw, encoding="utf-8-sig") as rf:
-            columns = next(csv.reader(rf), None)
-        if columns:
-            writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
-        log.info("Resuming from offset %s, appending to the existing report file", start_offset)
-
-    offset, page_no, saved, total = start_offset, 0, 0, 0
-    started = time.time()
-    try:
-        while True:
-            if time.time() - state["at"] > 50 * 60:  # token lasts 60 min
-                login()
+    def current_token(self, force=False, seen=None):
+        with self.lock:  # one thread refreshes, the others reuse the new token
+            if force and seen is not None and seen != self.token:
+                return self.token
+            if force or time.time() - self.token_at > 45 * 60:  # tokens last 60 min
+                self.login()
                 log.info("Saviynt token refreshed")
-            payload = {"analyticsname": report, "offset": str(offset), "max": str(page_size)}
-            t0 = time.time()
-            hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {state['token']}"}
-            s, text = http("POST", url, hdr, json.dumps(payload), timeout, retries)
-            if s == 401:
-                login()
-                hdr["Authorization"] = f"Bearer {state['token']}"
-                s, text = http("POST", url, hdr, json.dumps(payload), timeout, retries)
-            if s != 200:
-                sys.exit(f"Report call failed at offset {offset} (HTTP {s}): {text[:500]}")
+            return self.token
 
+    def page(self, offset, size):
+        payload = json.dumps({"analyticsname": self.report, "offset": str(offset), "max": str(size)})
+        tok = self.current_token()
+        for _ in range(2):
+            hdr = {"Content-Type": "application/json", "Authorization": f"Bearer {tok}"}
+            s, text = http("POST", self.url, hdr, payload, self.timeout, self.retries)
+            if s == 401:
+                tok = self.current_token(force=True, seen=tok)
+                continue
+            if s != 200:
+                raise RuntimeError(f"HTTP {s}: {text[:300]}")
             resp = json.loads(text)
-            if page_no == 0:
-                with open(paths.first_json, "w", encoding="utf-8") as jf:
-                    json.dump(resp, jf, indent=2, ensure_ascii=False)
             rows = extract_rows(resp)
             if rows is None:
-                sys.exit(f"No rows in the response (keys: {list(resp.keys())}). "
-                         f"Message: {resp.get('msg') or resp.get('message') or ''}")
-            total = int(resp.get("totalcount") or resp.get("totalCount") or resp.get("total") or total or 0)
+                raise RuntimeError(f"No rows in response (keys {list(resp.keys())}): "
+                                   f"{resp.get('msg') or resp.get('message') or ''}")
+            total = int(resp.get("totalcount") or resp.get("totalCount") or resp.get("total") or 0)
+            return resp, rows, total
+        raise RuntimeError("still unauthorised after re-login")
 
-            if rows and writer is None:
-                columns = list(rows[0].keys())
-                writer = csv.DictWriter(fh, fieldnames=columns, extrasaction="ignore")
-                writer.writeheader()
-                log.info("Report columns: %s", ", ".join(columns))
-            if rows:
-                writer.writerows({k: cell(r.get(k)) for k in columns} for r in rows)
-                fh.flush()
 
-            saved += len(rows)
-            offset += len(rows)
-            page_no += 1
-            log.info("Page %s: offset %s -> %s rows in %.0fs | %s%s", page_no, offset - len(rows),
-                     len(rows), time.time() - t0, offset, f" of {total}" if total else "")
-            if not rows or (total and offset >= total) or (not total and len(rows) < page_size):
-                break
-            if max_pages and page_no >= max_pages:
-                log.info("MAX_PAGES=%s reached - test run", max_pages)
-                break
-    except SystemExit:
-        log.error("Stopped at offset %s. To resume, set START_OFFSET=%s in the .env", offset, offset)
-        raise
-    except KeyboardInterrupt:
-        log.warning("Stopped by user. To resume, set START_OFFSET=%s in the .env", offset)
-        raise
-    finally:
-        fh.close()
-    log.info("Report saved: %s rows this run -> %s (%.1f min)", saved, paths.raw,
-             (time.time() - started) / 60)
+def _save_json(path, obj):
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, ensure_ascii=False)
+    os.replace(tmp, path)
+
+
+def fetch_report(paths):
+    page_size = cfg_int("PAGE_SIZE", 500)
+    workers = max(1, cfg_int("PARALLEL_REQUESTS", 4))
+    max_pages = cfg_int("MAX_PAGES", 0)
+    resume = cfg_bool("RESUME", "true")
+    max_age_h = cfg_int("RESUME_MAX_AGE_HOURS", 24)
+
+    try:
+        sv = SaviyntReport()
+    except RuntimeError as e:
+        sys.exit(str(e))
+    log.info("Saviynt login OK as %s", sv.user)
+    log.info("Report '%s' from %s", sv.report, sv.url)
+
+    # ---- page cache: every page is saved as it arrives, so a stopped run resumes ----
+    cache = os.path.join(paths.dir, "saviynt_report_pages")
+    manifest_path = os.path.join(cache, "manifest.json")
+    os.makedirs(cache, exist_ok=True)
+    manifest = None
+    if resume and os.path.exists(manifest_path):
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+            age_h = (time.time() - manifest.get("started", 0)) / 3600
+            if manifest.get("report") != sv.report or manifest.get("page_size") != page_size or age_h > max_age_h:
+                log.info("Previous partial run is older than %sh or used other settings - starting fresh", max_age_h)
+                manifest = None
+        except (OSError, ValueError):
+            manifest = None
+    if manifest is None:
+        for f in os.listdir(cache):
+            if f.startswith("page_") or f == "manifest.json":
+                os.remove(os.path.join(cache, f))
+        manifest = {"report": sv.report, "page_size": page_size, "started": time.time()}
+        _save_json(manifest_path, manifest)
+    else:
+        done = len([f for f in os.listdir(cache) if f.startswith("page_") and f.endswith(".json")])
+        log.info("Resuming the run started %s - %s pages already saved",
+                 datetime.fromtimestamp(manifest["started"]).strftime("%Y-%m-%d %H:%M"), done)
+
+    def page_file(offset):
+        return os.path.join(cache, f"page_{offset:09d}.json")
+
+    def get_page(offset):
+        if os.path.exists(page_file(offset)):
+            with open(page_file(offset), encoding="utf-8") as fh:
+                return json.load(fh), True
+        t0 = time.time()
+        resp, rows, total = sv.page(offset, page_size)
+        data = {"offset": offset, "total": total, "rows": rows, "seconds": round(time.time() - t0)}
+        _save_json(page_file(offset), data)
+        if offset == 0:
+            _save_json(paths.first_json, resp)
+        return data, False
+
+    started = time.time()
+    # ---- first page: tells us the total and the real page size ----
+    try:
+        first, cached = get_page(0)
+    except RuntimeError as e:
+        sys.exit(f"First report call failed: {e}")
+    total = first["total"] or manifest.get("total", 0)
+    step = page_size
+    if first["rows"] and len(first["rows"]) < page_size and (not total or total > len(first["rows"])):
+        step = len(first["rows"])
+        log.warning("Saviynt returned %s rows per page (PAGE_SIZE=%s) - paging by %s", step, page_size, step)
+    manifest.update({"total": total, "step": step})
+    _save_json(manifest_path, manifest)
+    log.info("Page at offset 0: %s rows%s | report total: %s", len(first["rows"]),
+             " (saved earlier)" if cached else f" in {first['seconds']}s", total or "unknown")
+
+    if not total:  # no total in the response: fall back to one page at a time
+        log.warning("Response has no total count - fetching one page at a time")
+        offsets, off = [0], step
+        while first["rows"] and len(first["rows"]) >= step and (not max_pages or len(offsets) < max_pages):
+            try:
+                first, _ = get_page(off)
+            except RuntimeError as e:
+                sys.exit(f"Report call failed at offset {off}: {e}. Run again to resume.")
+            offsets.append(off)
+            log.info("Page at offset %s: %s rows", off, len(first["rows"]))
+            off += step
+    else:
+        offsets = list(range(0, total, step))
+        if max_pages:
+            offsets = offsets[:max_pages]
+        todo = [o for o in offsets[1:] if not os.path.exists(page_file(o))]
+        n_pages = len(offsets)
+        log.info("Pages: %s total, %s already saved, %s to fetch with %s parallel requests",
+                 n_pages, n_pages - len(todo), len(todo), workers)
+        failed, done = [], n_pages - len(todo)
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
+            futures = {pool.submit(get_page, o): o for o in todo}
+            fetch_t0 = time.time()
+            for i, fut in enumerate(as_completed(futures), 1):
+                o = futures[fut]
+                try:
+                    data, _ = fut.result()
+                    done += 1
+                    rate = (time.time() - fetch_t0) / i
+                    eta = rate * (len(todo) - i) / 60
+                    log.info("Page at offset %s: %s rows in %ss | %s/%s pages | ~%.0f min left",
+                             o, len(data["rows"]), data["seconds"], done, n_pages, eta)
+                    if len(data["rows"]) < step and o + step < total:
+                        log.warning("Offset %s returned only %s rows (expected %s)", o, len(data["rows"]), step)
+                except Exception as e:  # keep going; the page is fetched again on the next run
+                    failed.append(o)
+                    log.warning("Page at offset %s failed: %s", o, e)
+        except KeyboardInterrupt:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        pool.shutdown(wait=True)
+        if failed:
+            sys.exit(f"{len(failed)} page(s) failed (offsets {', '.join(map(str, sorted(failed)[:10]))}"
+                     f"{'...' if len(failed) > 10 else ''}). Run the script again - saved pages are kept "
+                     "and only the missing pages are fetched.")
+
+    # ---- combine pages, in order, into the report CSV ----
+    columns, seen_cols, written = [], set(), 0
+    with open(page_file(0), encoding="utf-8") as fh:
+        for r in json.load(fh)["rows"][:1]:
+            columns = list(r.keys())
+    seen_cols = set(columns)
+    with open(paths.raw, "w", newline="", encoding="utf-8-sig") as out:
+        w = csv.DictWriter(out, fieldnames=columns, extrasaction="ignore")
+        w.writeheader()
+        for o in offsets:
+            with open(page_file(o), encoding="utf-8") as fh:
+                rows = json.load(fh)["rows"]
+            for r in rows:
+                if not seen_cols.issuperset(r.keys()):
+                    extra = set(r.keys()) - seen_cols
+                    seen_cols |= extra
+                    log.warning("New columns later in the report are not saved: %s", ", ".join(sorted(extra)))
+                w.writerow({k: cell(r.get(k)) for k in columns})
+                written += 1
+    log.info("Report columns: %s", ", ".join(columns))
+    log.info("Report saved: %s rows -> %s (%.1f min)", written, paths.raw, (time.time() - started) / 60)
+    if total and not max_pages and written != total:
+        log.warning("Saved %s rows but the report total is %s - the report may have changed during the run",
+                    written, total)
+
+    # ---- clean up the page cache after a complete run ----
+    if not max_pages:
+        for f in os.listdir(cache):
+            if f.startswith("page_") or f == "manifest.json":
+                os.remove(os.path.join(cache, f))
+        try:
+            os.rmdir(cache)
+        except OSError:
+            pass
 
 
 # --------------------------------------------------------------------------
@@ -512,6 +634,8 @@ def main():
 if __name__ == "__main__":
     try:
         main()
+    except KeyboardInterrupt:
+        sys.exit("\nStopped. Run the script again to resume - pages already fetched are kept.")
     except PermissionError as e:
         sys.exit(f"\nCannot write {getattr(e, 'filename', '') or 'an output file'} - it is open in "
                  "another program (usually Excel). Close it and run again.")
