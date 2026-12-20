@@ -388,12 +388,13 @@ def build_flexera_files(paths):
     assign_cols = ["username", "email", "firstname", "lastname", "subscription_name",
                    "total_accounts", "country", "country_name", "employee_type", "user_status"]
     activity_cols = ["username", "activity_name", "last_activity_date", "email", "subscription_name"]
-    # Flexera requires an "Activity or event name" - a fixed label from the .env
-    activity_name = cfg("ACTIVITY_NAME", "Login") or "Login"
     # last activity = the date this script runs (today)
     # Time is taken in UTC, so a format ending in Z (ISO 8601 UTC) is correct
     today = datetime.now(timezone.utc).strftime(date_fmt)
     log.info("Last activity date for all users: %s (today, UTC)", today)
+    # Flexera requires an "Activity or event name". Blank ACTIVITY_NAME = same value as the
+    # date (like the GitHub import, which maps its date column to both fields)
+    activity_name = cfg("ACTIVITY_NAME", "") or today
 
     assignments, activities, excluded, seen = [], [], [], set()
     counts = {high: 0, low: 0}
