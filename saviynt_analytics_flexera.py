@@ -112,20 +112,46 @@ _CTX = None
 
 
 def ssl_context():
-    """Certificate verification stays on. Python 3.13+ strict mode rejects the corporate
-    TLS-inspection root ("Basic Constraints of CA cert not marked critical"), so only that
-    extra strictness is switched off."""
+    """
+    Certificate verification always stays on. Three ways to trust the server's certificate:
+      1. SSL_CA_BUNDLE set      -> trust the certificate file(s) given (exported from the browser)
+      2. SSL_USE_WINDOWS_TRUST  -> let Windows check the certificate, exactly like the browser does
+         (needs: py -m pip install truststore). Fixes "unable to get local issuer certificate"
+         on servers where Windows downloads missing root certificates only on demand.
+      3. otherwise              -> Python's default (Windows certificate store as loaded by Python)
+    SSL_RELAX_STRICT: Python 3.13+ strict mode rejects corporate TLS-inspection roots
+    ("Basic Constraints of CA cert not marked critical"); only that extra rule is relaxed.
+    """
     global _CTX
-    if _CTX is None:
+    if _CTX is not None:
+        return _CTX
+    bundle = cfg("SSL_CA_BUNDLE")
+    use_windows = cfg("SSL_USE_WINDOWS_TRUST", "auto").lower()
+    if bundle:
+        if not os.path.isabs(bundle):
+            bundle = os.path.join(SCRIPT_DIR, bundle)
+        if not os.path.exists(bundle):
+            sys.exit(f"SSL_CA_BUNDLE file not found: {bundle}")
+        ctx = ssl.create_default_context(cafile=bundle)
+        ctx.load_default_certs()
+        log.info("SSL: trusting %s + default certificates", os.path.basename(bundle))
+    elif use_windows in ("auto", "true", "yes", "1"):
+        try:
+            import truststore
+            ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            log.info("SSL: using the Windows certificate check (truststore)")
+        except ImportError:
+            if use_windows != "auto":
+                sys.exit("SSL_USE_WINDOWS_TRUST=true needs the truststore package: py -m pip install truststore")
+            ctx = ssl.create_default_context()
+    else:
         ctx = ssl.create_default_context()
-        bundle = cfg("SSL_CA_BUNDLE")
-        if bundle:
-            if not os.path.isabs(bundle):
-                bundle = os.path.join(SCRIPT_DIR, bundle)
-            ctx.load_verify_locations(cafile=bundle)
-        if cfg_bool("SSL_RELAX_STRICT", "true") and hasattr(ssl, "VERIFY_X509_STRICT"):
+    if cfg_bool("SSL_RELAX_STRICT", "true") and hasattr(ssl, "VERIFY_X509_STRICT"):
+        try:
             ctx.verify_flags &= ~ssl.VERIFY_X509_STRICT
-        _CTX = ctx
+        except (AttributeError, ValueError):
+            pass
+    _CTX = ctx
     return _CTX
 
 
@@ -149,8 +175,9 @@ def http(method, url, headers=None, body=None, timeout=120, retries=3):
             reason = getattr(e, "reason", e)
             host = urllib.parse.urlsplit(url).netloc
             if isinstance(reason, ssl.SSLError):
-                sys.exit(f"SSL error connecting to {host}: {reason}\nSet SSL_CA_BUNDLE to your company "
-                         "root certificate (Base-64 .cer) and keep SSL_RELAX_STRICT=true.")
+                sys.exit(f"SSL error connecting to {host}: {reason}\nFix: run 'py -m pip install truststore' "
+                         "(uses the same certificate check as the browser), or export the site's root "
+                         "certificate from the browser as Base-64 .cer and set SSL_CA_BUNDLE to it.")
             if isinstance(reason, socket.gaierror):
                 sys.exit(f"Cannot resolve {host} ({reason}). Check the URL and VPN.")
             if attempt < retries:
