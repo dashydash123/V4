@@ -387,7 +387,9 @@ def build_flexera_files(paths):
     # username is Saviynt's unique key, so it is used directly as Flexera's unique user identifier
     assign_cols = ["username", "email", "firstname", "lastname", "subscription_name",
                    "total_accounts", "country", "country_name", "employee_type", "user_status"]
-    activity_cols = ["username", "email", "subscription_name", "last_activity_date"]
+    activity_cols = ["username", "activity_name", "last_activity_date", "email", "subscription_name"]
+    # Flexera requires an "Activity or event name" - a fixed label from the .env
+    activity_name = cfg("ACTIVITY_NAME", "Login") or "Login"
     # last activity = the date this script runs (today)
     # Time is taken in UTC, so a format ending in Z (ISO 8601 UTC) is correct
     today = datetime.now(timezone.utc).strftime(date_fmt)
@@ -429,8 +431,9 @@ def build_flexera_files(paths):
             "country": get(r, c_country), "country_name": get(r, c_country_name),
             "employee_type": get(r, c_emptype), "user_status": status,
         })
-        activities.append({"username": uid, "email": email,
-                           "subscription_name": sub, "last_activity_date": today})
+        activities.append({"username": uid, "activity_name": activity_name,
+                           "last_activity_date": today, "email": email,
+                           "subscription_name": sub})
 
     # Flexera files: plain UTF-8 (no Excel byte-order mark) so the header row stays clean
     for path, cols, data in ((paths.assign, assign_cols, assignments),
