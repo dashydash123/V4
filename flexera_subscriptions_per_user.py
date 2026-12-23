@@ -18,6 +18,7 @@ Needs: pip install requests openpyxl
 
 import csv
 import os
+import ssl
 import sys
 import time
 from datetime import datetime
@@ -29,6 +30,7 @@ from openpyxl.cell import WriteOnlyCell
 from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Font, PatternFill
 from openpyxl.utils import get_column_letter
+from requests.adapters import HTTPAdapter
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_SETTINGS = SCRIPT_DIR / "subscriptions_per_user.env"
@@ -182,10 +184,33 @@ def load_settings(path):
 
 # --------------------------------------------------------------------- API
 
+class SystemTrustAdapter(HTTPAdapter):
+    """Also trust the certificates the operating system trusts.
+
+    On a company laptop the Windows certificate store holds the Zscaler root,
+    which Python's own list lacks. Certificates and host names are still checked.
+    """
+
+    @staticmethod
+    def _context():
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.load_default_certs()
+        return context
+
+    def init_poolmanager(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._context()
+        return super().init_poolmanager(*args, **kwargs)
+
+    def proxy_manager_for(self, *args, **kwargs):
+        kwargs["ssl_context"] = self._context()
+        return super().proxy_manager_for(*args, **kwargs)
+
+
 class FlexeraClient:
     def __init__(self, settings):
         self.settings = settings
         self.session = requests.Session()
+        self.session.mount("https://", SystemTrustAdapter())
         self.token = None
         self.token_expires = 0.0
 
@@ -197,9 +222,9 @@ class FlexeraClient:
                 response = self.session.request(method, url, timeout=(15, 180), **kwargs)
             except requests.exceptions.SSLError as exc:
                 raise ReportError(
-                    "Secure connection failed. On a network that inspects traffic (e.g. Zscaler), "
-                    "set REQUESTS_CA_BUNDLE in the settings file to the company root "
-                    f"certificate (.pem).\n{exc}") from exc
+                    "Secure connection failed: the certificate is not trusted by Python or by "
+                    "this computer. Ask IT for the company (Zscaler) root certificate as a .pem "
+                    f"file and set REQUESTS_CA_BUNDLE to its path.\n{exc}") from exc
             except (requests.ConnectionError, requests.Timeout) as exc:
                 if attempt == MAX_ATTEMPTS:
                     raise ReportError(f"Could not reach Flexera: {exc}") from exc
