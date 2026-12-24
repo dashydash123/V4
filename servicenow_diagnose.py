@@ -102,7 +102,7 @@ from xml.sax.saxutils import escape as xml_escape
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-SCRIPT_VERSION = "v15.3 (2026-12-24: per-user products via licence roles, as Flexera does)"
+SCRIPT_VERSION = "v15.4 (2026-12-24: fixes HTTP 414 on SPM lookup; role mapping by name)"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CUSTOM_ROLE_PREFIXES = ("x_", "u_")
@@ -355,7 +355,8 @@ class ServiceNow:
                 raise
         raise RuntimeError(f"GET failed after retries: {url}")
 
-    def table(self, table, query="", fields=None, label=None, quiet=False, limit=None):
+    def table(self, table, query="", fields=None, label=None, quiet=False, limit=None,
+              display="false"):
         rows, offset, label = [], 0, label or table
         page = self.cfg.page_size
         while True:
@@ -364,7 +365,7 @@ class ServiceNow:
                 "sysparm_limit": min(page, limit) if limit else page,
                 "sysparm_offset": offset,
                 "sysparm_exclude_reference_link": "true",
-                "sysparm_display_value": "false",
+                "sysparm_display_value": display,
             }
             if fields:
                 params["sysparm_fields"] = ",".join(fields)
@@ -862,33 +863,113 @@ def subscription_entitlement_ids(sn, sub):
     return sorted(r["sys_id"] for r in ents), sorted(linked)
 
 
-def list_uhs_subscriptions(sn, sf, tbl, name):
-    """No id match: list the subscriptions the table does hold (diagnostics file) and return
-    those whose name starts with the same product name (the part before ' - ')."""
+IN_CHUNK = 50          # sys_ids per request: longer lists make the URL too long (HTTP 414)
+
+
+def rows_for_ids(sn, tbl, field, ids, fields, label=None):
+    """Rows whose <field> is one of ids, in small requests. Checked again here because
+    ServiceNow ignores a query on a field that does not exist and returns everything."""
+    ids, out = sorted(set(ids)), []
+    for i in range(0, len(ids), IN_CHUNK):
+        part = ids[i:i + IN_CHUNK]
+        got = sn.table(tbl, f"{field}IN{','.join(part)}", fields=fields, label=label or tbl,
+                       quiet=True)
+        out += [r for r in got if val(r.get(field)) in part]
+        if got and not any(val(r.get(field)) for r in got):
+            break                                        # field missing on this table
+    return out
+
+
+def base_name(name):
+    return name.split(" - ")[0].strip().lower()
+
+
+def pick_names(names, name):
+    """Which of these subscription names are the wanted product? Exact name first; else the
+    same product name and the same kind of licence ('User' ~ 'SPM User')."""
+    same = {n for n in names if n and n.lower().startswith(base_name(name))}
+    exact = {n for n in same if n.strip().lower() == name.lower()}
+    if exact:
+        return exact
+    kind = name.rsplit(" - ", 1)[-1].strip().lower()
+    alike = {n for n in same if n.strip().lower().endswith(kind)}
+    return alike or (same if len(same) == 1 else set())
+
+
+def subscription_ids(sn, sub):
+    """Every id the product goes by. Linked subscription_detail rows are dropped when their
+    own name shows they are another product, so users of other products are never counted."""
+    name = val(sub.get("name"))
+    direct = subscription_detail_ids(sn, sub)
+    ents, linked = subscription_entitlement_ids(sn, sub)
+    names = {r["sys_id"]: val(r.get("name")) or val(r.get("subscription_name"))
+             for r in (_SUB_DETAIL or [])}
+    keep = [i for i in linked if not names.get(i) or
+            names[i].lower().startswith(base_name(name))]
+    diag(f"SPM-style lookup: {name}: ids found - subscription_detail {len(direct)}, "
+         f"subscription_entitlement {len(ents)}, linked detail rows {len(linked):,}"
+         + (f" ({len(linked) - len(keep):,} dropped: other products)"
+            if len(keep) != len(linked) else ""))
+    return {sub["sys_id"], *direct, *ents, *keep}
+
+
+def group_subscriptions(sn, tbl, sf):
+    """[(display name, id, rows)] held in an assignment table, or None if not available."""
     try:
-        total = sn.count(tbl, "")
-        diag(f"SPM-style lookup: {tbl}: {total:,} rows readable, none linked to {name} by id"
-             + (" (0 rows = empty, or no read access for the API user)" if not total else ""))
-        if not total:
-            return []
         res = sn.get(f"/api/now/stats/{tbl}", {
             "sysparm_count": "true", "sysparm_group_by": sf,
             "sysparm_display_value": "all"}).get("result", [])
         found = []
         for r in res if isinstance(res, list) else []:
             g = (r.get("groupby_fields") or [{}])[0]
-            found.append((g.get("display_value") or "", g.get("value") or "",
+            found.append((str(g.get("display_value") or ""), str(g.get("value") or ""),
                           (r.get("stats") or {}).get("count", "")))
-    except (OSError, ValueError, AttributeError, KeyError, RuntimeError) as e:
-        DIAG.append(f"  {tbl}: could not list subscriptions ({e})")   # diagnostics only
-        return []
-    DIAG.append(f"  {tbl} holds {len(found)} subscriptions (name | id | users):")
-    DIAG.extend(f"    {n} | {i} | {c}" for n, i, c in sorted(found))
-    base = name.split(" - ")[0].strip().lower()
-    near = [f for f in found if f[1] and f[0].lower().startswith(base)]
-    for n, i, c in near:
-        diag(f"possible match in {tbl}: '{n}' | {i} | {c} users")
-    return near
+        return found or None
+    except (OSError, ValueError, AttributeError, KeyError, TypeError, RuntimeError) as e:
+        DIAG.append(f"  {tbl}: could not group by {sf} ({e})")
+        return None
+
+
+def users_from_uhs(sn, cfg, sub):
+    """Users assigned to a per-user product in the subscription assignment tables."""
+    name, uf = val(sub.get("name")), cfg.uhs_user_field
+    ids = subscription_ids(sn, sub)
+    for tbl in ([cfg.uhs_table] if cfg.uhs_table else UHS_TABLE_CANDIDATES):
+        sf = UHS_SUB_FIELDS.get(tbl, cfg.uhs_sub_field)
+        try:
+            total = sn.count(tbl, "")
+        except urllib.error.HTTPError as e:
+            why = {400: "table does not exist on this instance", 403: "no read access",
+                   404: "table does not exist on this instance"}.get(e.code, "request failed")
+            diag(f"SPM-style lookup: {tbl}: HTTP {e.code} ({why})")
+            continue
+        if not total:
+            diag(f"SPM-style lookup: {tbl}: 0 rows (empty, or the API user has no read access)")
+            continue
+        found = group_subscriptions(sn, tbl, sf)
+        how, use = "id", ids
+        if found is not None:
+            DIAG.append(f"  {tbl} holds {len(found)} subscriptions (name | id | rows):")
+            DIAG.extend(f"    {n} | {i} | {c}" for n, i, c in sorted(found))
+            use = {i for _, i, _ in found} & ids
+            if not use:
+                chosen = pick_names({n for n, _, _ in found}, name)
+                use = {i for n, i, _ in found if i and n in chosen}
+                how = "name: " + "; ".join(sorted(chosen))
+        try:
+            rows = rows_for_ids(sn, tbl, sf, use, [uf, sf]) if use else []
+        except urllib.error.HTTPError as e:
+            diag(f"SPM-style lookup: {tbl}: HTTP {e.code} while reading users")
+            continue
+        users = {val(r.get(uf)) for r in rows} - {""}
+        if users:
+            diag(f"uhs: {name}: {len(users):,} users from {tbl}.{uf} (matched on {how})")
+            return users, tbl
+        diag(f"SPM-style lookup: {tbl}: {total:,} rows readable, none for {name}")
+        for n, i, c in found or []:
+            if n.lower().startswith(base_name(name)):
+                diag(f"possible match in {tbl}: '{n}' | {i} | {c} rows")
+    return None, None
 
 
 def measured_types(sub, role_types):
@@ -902,10 +983,8 @@ def licence_roles_for(sn, cfg, sub, role_names, role_types):
       A. sn_sub_man_license_application_roles: entitlement -> role -> role type
       B. subscription_has_family / license_has_family -> family_id -> license_role
     Every candidate role goes to <Product>_licence_roles.csv, used or not."""
-    name, sid = val(sub.get("name")), sub["sys_id"]
-    detail = subscription_detail_ids(sn, sub)
-    ents, linked = subscription_entitlement_ids(sn, sub)
-    ids = {sid, *detail, *ents, *linked}
+    name = val(sub.get("name"))
+    ids = subscription_ids(sn, sub)
     wanted = measured_types(sub, role_types)
     by_name = {n.lower(): r for r, n in role_names.items()}
     type_names = {t.lower() for t in role_types.values()} | {
@@ -919,13 +998,29 @@ def licence_roles_for(sn, cfg, sub, role_names, role_types):
             used[rid] = rtype
 
     rows = sn.try_table("sn_sub_man_license_application_roles",
-                        label="subscription role mapping", quiet=True)
+                        label="subscription role mapping", quiet=True, display="all")
     if rows is not None:
-        mine = [r for r in rows if ids & {val(v) for v in r.values()}]
+        def shown(v):
+            return str(v.get("display_value") or "") if isinstance(v, dict) else val(v)
+        mine, by = [r for r in rows if ids & {val(v) for v in r.values()}], "id"
+        if not mine:
+            labels = {shown(v) for r in rows for v in r.values()}
+            chosen = pick_names(labels, name)
+            mine = [r for r in rows if chosen & {shown(v) for v in r.values()}]
+            by = "name: " + "; ".join(sorted(chosen))
+            if not mine:
+                words = base_name(name).split()[:2]
+                near = sorted({x for x in labels if all(w in x.lower() for w in words)})
+                diag("licence roles: role mapping table: names close to this product: "
+                     + ("; ".join(near[:8]) or "none"))
+                if rows:
+                    DIAG.append("  role mapping table fields: " + ", ".join(sorted(rows[0])))
+                    DIAG.append("  sample: " + json.dumps(
+                        {k: shown(v) for k, v in rows[0].items() if shown(v)})[:1500])
         diag(f"licence roles: sn_sub_man_license_application_roles: {len(rows):,} rows readable, "
-             f"{len(mine):,} for {name}")
+             f"{len(mine):,} for {name}" + (f" (matched on {by})" if mine else ""))
         for r in mine:
-            vals = [val(v) for v in r.values()]
+            vals = [val(v) for v in r.values()] + [shown(v) for v in r.values()]
             rid = next((v for v in vals if v in role_names), "") or \
                 next((by_name[v.lower()] for v in vals if v.lower() in by_name), "")
             rtype = next((role_types[v] for v in vals if v in role_types), "") or \
@@ -938,12 +1033,12 @@ def licence_roles_for(sn, cfg, sub, role_names, role_types):
         fams = set()
         for tbl, f in (("subscription_has_family", "subscription"),
                        ("license_has_family", "license")):
-            fr = sn.try_table(tbl, f"{f}IN{','.join(sorted(ids))}",
-                              fields=[f, "application.family_id", "subscription_family.family_id",
-                                      "category"], label=tbl, quiet=True)
-            if fr is None:
+            try:
+                mine = rows_for_ids(sn, tbl, f, ids, [f, "application.family_id",
+                                    "subscription_family.family_id", "category"])
+            except urllib.error.HTTPError as e:
+                diag(f"licence roles: {tbl}: HTTP {e.code}")
                 continue
-            mine = [r for r in fr if val(r.get(f)) in ids]
             got = {val(r.get(k)) for r in mine
                    for k in ("application.family_id", "subscription_family.family_id")} - {""}
             diag(f"licence roles: {tbl}: {len(mine):,} rows for {name}, families: "
@@ -966,58 +1061,6 @@ def licence_roles_for(sn, cfg, sub, role_names, role_types):
         write_csv(cfg.path(f"{sub['_slug']}_licence_roles.csv"),
                   ["product", "role", "role_type", "category", "source", "counted"], cand)
     return used, source
-
-
-def users_from_uhs(sn, cfg, sub):
-    """Per-user subscription allocations from the user-has-subscription table.
-    Tries the license_details sys_id first, then the matching subscription_detail records."""
-    sid, name = sub["sys_id"], val(sub.get("name"))
-    tables = [cfg.uhs_table] if cfg.uhs_table else UHS_TABLE_CANDIDATES
-    uf = cfg.uhs_user_field
-    detail_ids = None
-    for tbl in tables:
-        sf = UHS_SUB_FIELDS.get(tbl, cfg.uhs_sub_field)
-        attempts, readable = [("license_details", [sid])], True
-        if detail_ids is None:
-            detail_ids = subscription_detail_ids(sn, sub)
-        if detail_ids and detail_ids != [sid]:
-            attempts.append(("subscription_detail", detail_ids))
-        ent_ids, linked = subscription_entitlement_ids(sn, sub)
-        if linked:
-            attempts.append(("subscription_entitlement -> subscription_detail", linked))
-        if ent_ids:
-            attempts.append(("subscription_entitlement", ent_ids))
-        for src, ids in attempts:
-            q = f"{sf}={ids[0]}" if len(ids) == 1 else f"{sf}IN{','.join(ids)}"
-            try:   # probe: ServiceNow ignores unknown fields, so check the field really matches
-                probe = sn.get(f"/api/now/table/{tbl}", {
-                    "sysparm_query": q, "sysparm_limit": 1,
-                    "sysparm_exclude_reference_link": "true"}).get("result", [])
-            except urllib.error.HTTPError as e:
-                diag(f"SPM-style lookup: {tbl}: NOT READABLE (HTTP {e.code})")
-                readable = False
-                break                                   # table missing / unreadable
-            if isinstance(probe, dict):
-                probe = [probe]
-            if not probe or val(probe[0].get(sf)) not in ids:
-                DIAG.append(f"  uhs table {tbl}: no rows for {name} via {src} ids")
-                continue
-            rows = sn.table(tbl, q, fields=[uf, sf], label=tbl)
-            users = {val(r.get(uf)) for r in rows if val(r.get(sf)) in ids and val(r.get(uf))}
-            diag(f"uhs: {name}: {len(users):,} users from {tbl}.{uf} (matched via {src})")
-            return users, tbl
-        if readable:
-            near = list_uhs_subscriptions(sn, sf, tbl, name)
-            if len(near) == 1:            # same product under one slightly different name
-                label, rid, _ = near[0]
-                rows = sn.table(tbl, f"{sf}={rid}", fields=[uf, sf], label=tbl)
-                users = {val(r.get(uf)) for r in rows
-                         if val(r.get(sf)) == rid and val(r.get(uf))}
-                if users:
-                    diag(f"uhs: {name}: {len(users):,} users from {tbl}.{uf} "
-                         f"(matched on name: '{label}')")
-                    return users, tbl
-    return None, None
 
 
 def classify(u, cfg, now):
