@@ -1,5 +1,5 @@
 # ============================================================================
-# servicenow_product_users.py  (v15)  -  settings
+# servicenow_product_users.py  (v15.1)  -  settings
 # Keep comments on their own lines: anything after "=" is read as the value.
 # ============================================================================
 
@@ -61,6 +61,9 @@ SSL_CA_BUNDLE=
 SN_ELP_FILE_NAME=ServiceNow_ELP.xlsx
 # Unrestricted User products: asof = users counted at ServiceNow's last calculation
 SN_ELP_BASIS=asof
+# Licences purchased separately that the ServiceNow API doesn't show (added to the
+# API's purchased figure in the ELP).  Format:  product name=quantity ; product name=quantity
+SN_ADDITIONAL_ENTITLEMENT=App Engine Enterprise - Unrestricted User=14320;Customer Service Management Standard - Unrestricted User v7=14320
 
 # ── SharePoint upload of the ELP workbook (Microsoft Graph, app-only) ───────
 # no = build the workbook only; yes = also upload it (replaces the file in the folder)
