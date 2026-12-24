@@ -22,12 +22,15 @@ Needs: pip install requests
 import argparse
 import csv
 import os
+import ssl
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
+from requests.adapters import HTTPAdapter
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 
@@ -52,6 +55,7 @@ DUMP_FIELDS = {
     "licensedSheetCreator": "licensed_sheet_creator",
     "resourceViewer": "resource_viewer",
     "lastLogin": "last_login",
+    "loginNote": "last_login_note",
     "seatTypeLastChangedAt": "seat_type_last_changed",
     "provisionalExpirationDate": "provisional_expiration_date",
     "customWelcomeScreenViewed": "welcome_screen_viewed",
@@ -110,6 +114,43 @@ def require(names, hint=""):
 
 # ---------- HTTP ----------
 
+class SystemTrustAdapter(HTTPAdapter):
+    """Trust the certificates installed in Windows as well as Python's own list.
+
+    Company networks that inspect traffic re-sign sites with a company certificate.
+    Windows trusts it, Python does not. Certificates and host names are still checked.
+    """
+
+    def __init__(self):
+        self.context = ssl.create_default_context()
+        # Python 3.13+ also rejects certificates with small formatting faults, which
+        # company certificates often have. Go back to the check used up to Python 3.12.
+        self.context.verify_flags &= ~ssl.VERIFY_X509_STRICT
+        super().__init__()
+
+    def init_poolmanager(self, *args, **kwargs):
+        super().init_poolmanager(*args, ssl_context=self.context, **kwargs)
+
+    def proxy_manager_for(self, proxy, **kwargs):
+        return super().proxy_manager_for(proxy, ssl_context=self.context, **kwargs)
+
+
+SESSION = requests.Session()
+SESSION.mount("https://", SystemTrustAdapter())
+
+
+def certificate_problem(error):
+    """Dig the actual reason out of a wrapped certificate error."""
+    while error is not None:
+        if isinstance(error, ssl.SSLError):
+            return getattr(error, "verify_message", "") or error.reason or "unknown TLS error"
+        inner = getattr(error, "reason", None)
+        if not isinstance(inner, BaseException):
+            inner = next((a for a in error.args if isinstance(a, BaseException)), None)
+        error = inner
+    return "unknown TLS error"
+
+
 def call(method, url, what, **kwargs):
     """Send a request, retrying throttling and temporary errors.
 
@@ -117,15 +158,15 @@ def call(method, url, what, **kwargs):
     """
     for attempt in range(len(RETRY_WAITS) + 1):
         try:
-            response = requests.request(method, url, timeout=TIMEOUT, **kwargs)
+            response = SESSION.request(method, url, timeout=TIMEOUT, **kwargs)
             if response.ok:
                 return response
             problem = f"HTTP {response.status_code}: {response.text[:500]}"
             can_retry = response.status_code in RETRY_STATUSES
-        except requests.exceptions.SSLError:
+        except requests.exceptions.SSLError as error:
             raise Stop(
-                f"{what} failed: the TLS certificate was not trusted. On a network that "
-                "inspects traffic, set REQUESTS_CA_BUNDLE in .env to the company CA file."
+                f"{what} failed: could not verify the certificate of "
+                f"{urlsplit(url).hostname} ({certificate_problem(error)})."
             ) from None
         except requests.RequestException as error:
             problem = type(error).__name__
@@ -199,6 +240,12 @@ def pull_users():
         org_user = org_users.get(user_id, {})
         user = {**org_user, **plan_user}
         user["lastLogin"] = org_user.get("lastLogin") or plan_user.get("lastLogin")
+        if user["lastLogin"]:
+            user["loginNote"] = ""
+        elif org_user:
+            user["loginNote"] = "Never logged in"
+        else:
+            user["loginNote"] = "Unknown: not in Smartsheet's login list"
         merged.append(user)
     merged.sort(key=lambda u: (u.get("email") or "").lower())
     return merged, plan_complete and org_complete
@@ -350,6 +397,12 @@ def main():
     # The BOM makes Excel show accented names correctly. Flexera's two files go without
     # it, because it would become part of the first column's name.
     write_csv(output_dir / DUMP_FILE, DUMP_COLUMNS, dump, encoding="utf-8-sig")
+
+    unknown = sum(row["sent_to_flexera"] == "Yes" and row["last_login_note"].startswith("Unknown")
+                  for row in dump)
+    if unknown:
+        print(f"  NOTE: Smartsheet gave no login record for {unknown} licensed users, so they have "
+              f"no activity row. See last_login_note in {DUMP_FILE}.")
 
     if args.no_push:
         print("Done. Nothing was sent to Flexera (--no-push).")
