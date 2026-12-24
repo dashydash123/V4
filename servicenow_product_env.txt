@@ -1,5 +1,5 @@
 # ============================================================================
-# servicenow_product_users.py  (v13)  -  settings
+# servicenow_product_users.py  (v15)  -  settings
 # Keep comments on their own lines: anything after "=" is read as the value.
 # ============================================================================
 
@@ -14,17 +14,24 @@ SN_ACCESS_TOKEN=
 
 # ── Products to pull ────────────────────────────────────────────────────────
 # Separate with ;  (exact names as in output/servicenow_available_products.csv)
-# Leave empty to only write servicenow_available_products.csv and stop
-SN_PRODUCTS=App Engine Enterprise - Unrestricted User;Customer Service Management Standard - Unrestricted User v7
+# The script picks the method from each product's meter type:
+#   Unrestricted User (App Engine, CSM) -> users + reconciliation + as-of + Flexera files
+#   per-user / role-based (SPM)         -> users + roles only (from user_has_subscription)
+#   Subscription Unit (ITOM)            -> no user list, allocated / purchased only
+SN_PRODUCTS=App Engine Enterprise - Unrestricted User;Customer Service Management Standard - Unrestricted User v7;ITOM AIOps Professional v2 - Subscription Unit;Strategic Portfolio Management Professional - User
 
 # Take a product's users from group membership:  product=group1|group2 ; product2=group3
 SN_PRODUCT_GROUPS=
 
-# Force "every active user" counting for these products (Unrestricted User / Unlimited
-# meter types are detected automatically, so this is normally left empty)
+# Take a product's users from named roles (overrides user_has_subscription for that product)
+# product=role1|role2|prefix*   (* = role name starts with). Leave empty for SPM.
+SN_PRODUCT_ROLES=
+
+# Force "every active user" counting (Unrestricted User / Unlimited are detected
+# automatically, so this is normally left empty)
 SN_ALL_USER_PRODUCTS=
 
-# ── Counting rules ──────────────────────────────────────────────────────────
+# ── Counting rules (Unrestricted User products) ─────────────────────────────
 # ServiceNow login window for a user to count (documented rule: 365)
 SN_ACTIVE_LOGIN_DAYS=365
 # Dormant flag in the _users.csv files only (does not change any count)
@@ -32,8 +39,8 @@ SN_DORMANT_DAYS=90
 # true = also exclude internal integration users (not in ServiceNow's documented rule)
 SN_EXCLUDE_INTEGRATION_USERS=false
 
-# ── Per-user subscriptions (not used by Unrestricted User products) ─────────
-# Leave SN_UHS_TABLE blank to auto-detect the user-has-subscription table
+# ── Per-user subscriptions (SPM) ────────────────────────────────────────────
+# Blank = auto: tries user_has_subscription first (Washington DC+), then older tables
 SN_UHS_TABLE=
 SN_UHS_SUBSCRIPTION_FIELD=subscription
 SN_UHS_USER_FIELD=user
@@ -43,7 +50,34 @@ SN_PAGE_SIZE=1000
 # Relative paths are created under the script's folder
 SN_OUTPUT_DIR=output
 
-# ── Flexera import files ────────────────────────────────────────────────────
+# ── Network / certificates ──────────────────────────────────────────────────
+# false = accept Zscaler-style CAs that Python 3.13+ rejects (chain + host still verified)
+SSL_STRICT=false
+# Optional extra trusted root certificate (.pem), only if IT gives you one
+SSL_CA_BUNDLE=
+
+# ── ELP workbook ────────────────────────────────────────────────────────────
+# One sheet per SKU (user list, or units for ITOM) + a final ELP sheet; same name every run
+SN_ELP_FILE_NAME=ServiceNow_ELP.xlsx
+# Unrestricted User products: asof = users counted at ServiceNow's last calculation
+SN_ELP_BASIS=asof
+
+# ── SharePoint upload of the ELP workbook (Microsoft Graph, app-only) ───────
+# no = build the workbook only; yes = also upload it (replaces the file in the folder)
+SHAREPOINT_PUSH=no
+# Microsoft Entra ID - SharePoint app authentication (paste your values)
+SHAREPOINT_TENANT_ID=
+SHAREPOINT_CLIENT_ID=
+SHAREPOINT_CLIENT_SECRET=
+# Drive ID is used if set; otherwise the site's default library is looked up from these two
+SHAREPOINT_SITE_HOSTNAME=
+SHAREPOINT_SITE_PATH=
+SHAREPOINT_DRIVE_ID=
+# Folder inside the document library, e.g. 3. IT Asset Management/.../SaaS/ServiceNow
+SHAREPOINT_FOLDER_PATH=
+SHAREPOINT_HTTP_TIMEOUT_SECONDS=120
+
+# ── Flexera import files (App Engine and CSM only) ──────────────────────────
 # asof = users counted at ServiceNow's last calculation (matches ServiceNow's figure)
 # live = users who count right now
 SN_FLEXERA_BASIS=asof
@@ -51,8 +85,8 @@ SN_FLEXERA_BASIS=asof
 SN_FLEXERA_SKIP_NO_EMAIL=true
 
 # ── Flexera push (same keys as the ADO script) ──────────────────────────────
-# no  = build servicenow_flexera_assignments.csv / _activities.csv only
-# yes = also push both files: token -> upload URL -> blob upload -> trigger import
+# no  = build the _flexera_assignments.csv / _flexera_activities.csv files only
+# yes = also push them: token -> upload URL -> blob upload -> trigger import
 FLEXERA_PUSH=no
 FLEXERA_TOKEN_URL=
 FLEXERA_CLIENT_ID=
@@ -60,7 +94,7 @@ FLEXERA_CLIENT_SECRET=
 FLEXERA_UPLOAD_URL=
 # Must contain {config_id}, as in the ADO .env
 FLEXERA_IMPORT_URL=
-# Each product is its own Flexera application with its own two import mappings.
+# App Engine and CSM are separate Flexera applications, each with its own two mappings.
 # Format:  product name=config id ; product name=config id   (names as in SN_PRODUCTS)
 FLEXERA_ASSIGNMENTS_CONFIG_IDS=App Engine Enterprise - Unrestricted User=;Customer Service Management Standard - Unrestricted User v7=
 FLEXERA_ACTIVITIES_CONFIG_IDS=App Engine Enterprise - Unrestricted User=;Customer Service Management Standard - Unrestricted User v7=
