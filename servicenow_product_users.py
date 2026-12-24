@@ -53,6 +53,8 @@ not internal integration user, logged in within SN_ACTIVE_LOGIN_DAYS (365).
   FLEXERA_UPLOAD_URL= / FLEXERA_IMPORT_URL=          (import URL contains {config_id})
   SN_ELP_FILE_NAME=ServiceNow_ELP.xlsx     ELP workbook: one sheet per SKU + final ELP sheet
   SN_ELP_BASIS=asof                        Unrestricted products: asof or live user list
+  SN_ADDITIONAL_ENTITLEMENT=Prod A=14320;Prod B=14320   licences bought outside ServiceNow,
+                                           added to the API's purchased figure in the ELP
   SHAREPOINT_PUSH=no                       yes = upload the workbook (replaces the old one)
   SHAREPOINT_TENANT_ID= / SHAREPOINT_CLIENT_ID= / SHAREPOINT_CLIENT_SECRET=
   SHAREPOINT_DRIVE_ID=                     or SHAREPOINT_SITE_HOSTNAME + SHAREPOINT_SITE_PATH
@@ -100,7 +102,7 @@ from xml.sax.saxutils import escape as xml_escape
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-SCRIPT_VERSION = "v15 (2026-12-24: ELP workbook (sheet per SKU + ELP) + SharePoint upload)"
+SCRIPT_VERSION = "v15.2 (2026-12-24: SPM users also matched via subscription_entitlement)"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CUSTOM_ROLE_PREFIXES = ("x_", "u_")
@@ -231,6 +233,20 @@ class Config:
         if self.elp_basis not in ("asof", "live"):
             sys.exit("[ERROR] SN_ELP_BASIS must be asof or live")
         self.sharepoint_push = env("SHAREPOINT_PUSH", "no").lower() == "yes"
+        # licences bought separately that the ServiceNow API doesn't show:
+        #   product=14320 ; product2=14320   (added to the purchased figure in the ELP)
+        self.additional_entitlement = {}
+        for part in env("SN_ADDITIONAL_ENTITLEMENT").split(";"):
+            if "=" not in part:
+                continue
+            prod, qty = part.rsplit("=", 1)
+            qty = qty.replace(",", "").strip()
+            if not prod.strip() or not qty:
+                continue
+            if not qty.lstrip("-").isdigit():
+                sys.exit(f"[ERROR] SN_ADDITIONAL_ENTITLEMENT: '{qty}' for '{prod.strip()}' "
+                         "is not a whole number")
+            self.additional_entitlement[prod.strip().lower()] = int(qty)
         out = env("SN_OUTPUT_DIR", "output")
         self.output_dir = out if os.path.isabs(out) else os.path.join(SCRIPT_DIR, out)
         os.makedirs(self.output_dir, exist_ok=True)
@@ -503,6 +519,12 @@ def fetch_products(sn, cfg):
                 selected.append(r)
     if not selected:
         sys.exit("[ERROR] none of SN_PRODUCTS matched a subscription.")
+    known = {k for r in selected for k in (val(r.get("name")).lower(),
+                                            r.get("_requested_as", "").lower())}
+    for k in cfg.additional_entitlement:
+        if k not in known:
+            diag(f"[WARN] SN_ADDITIONAL_ENTITLEMENT: '{k}' does not match any product in "
+                 f"SN_PRODUCTS - not added")
 
     # disambiguate duplicate names (e.g. same SKU on two contracts)
     name_count = defaultdict(int)
@@ -512,8 +534,13 @@ def fetch_products(sn, cfg):
         n = val(r.get("name"))
         r["_slug"] = slug(n) if name_count[n] == 1 else \
             slug(f"{n}_{val(r.get('start_date'))}_{r['sys_id'][:6]}")
+        add = additional_entitlement(cfg, r)
+        extra = ""
+        if add:
+            api = as_int(r.get("count")) or 0
+            extra = f" (+{add:,} purchased separately = {api + add:,})"
         print(f"  - {n}  [{val(r.get('meter_type')) or val(r.get('license_type'))}]  "
-              f"allocated {val(r.get('allocated'))} / purchased {val(r.get('count'))}")
+              f"allocated {val(r.get('allocated'))} / purchased {val(r.get('count'))}{extra}")
         calc = parse_dt(r.get("last_allocation_cal_on")) if counts_all_active(cfg, r) else None
         if calc:
             age_h = (datetime.now(timezone.utc) - calc).total_seconds() / 3600
@@ -809,6 +836,55 @@ def subscription_detail_ids(sn, sub):
     return hits
 
 
+_SUB_ENT = None
+
+
+def subscription_entitlement_ids(sn, sub):
+    """(entitlement sys_ids, linked subscription_detail sys_ids) for a product. Entitlements
+    are matched on product code, license_details sys_id or exact name. Links to
+    subscription_detail use only ids unique to one entitlement - never parent_entitlement_id,
+    which every product on the contract shares."""
+    global _SUB_ENT
+    if _SUB_ENT is None:
+        _SUB_ENT = sn.try_table("subscription_entitlement", label="subscription_entitlement",
+                                quiet=True) or []
+        DIAG.append(f"  subscription_entitlement: {len(_SUB_ENT):,} rows")
+    wanted = {x for x in (sub["sys_id"].lower(), val(sub.get("name")).strip().lower(),
+                          val(sub.get("product_code")).strip().lower()) if x}
+    ents = [r for r in _SUB_ENT
+            if wanted & {val(v).strip().lower() for v in r.values() if val(v)}]
+    detail = _SUB_DETAIL or []
+    detail_by_id = {r["sys_id"] for r in detail}
+    keys = {val(r.get(k)) for r in ents
+            for k in ("sys_id", "entitlement_id", "subscription_identifier")} - {""}
+    linked = {val(v) for r in ents for v in r.values() if val(v) in detail_by_id}
+    linked |= {r["sys_id"] for r in detail if keys & {val(v) for v in r.values()}}
+    return sorted(r["sys_id"] for r in ents), sorted(linked)
+
+
+def list_uhs_subscriptions(sn, cfg, tbl, name):
+    """Lookup failed: show which subscriptions the table does hold, so the right one is
+    visible in a single run."""
+    try:
+        res = sn.get(f"/api/now/stats/{tbl}", {
+            "sysparm_count": "true", "sysparm_group_by": cfg.uhs_sub_field,
+            "sysparm_display_value": "all"}).get("result", [])
+    except (OSError, ValueError, AttributeError, RuntimeError) as e:   # diagnostics only
+        DIAG.append(f"  {tbl}: could not list subscriptions ({e})")
+        return
+    found = []
+    for r in res if isinstance(res, list) else []:
+        g = (r.get("groupby_fields") or [{}])[0]
+        found.append((g.get("display_value") or "", g.get("value") or "",
+                      (r.get("stats") or {}).get("count", "")))
+    DIAG.append(f"  {tbl} holds {len(found)} subscriptions (name | id | users):")
+    DIAG.extend(f"    {n} | {i} | {c}" for n, i, c in sorted(found))
+    words = name.lower().split()[:2]
+    near = [f for f in found if all(w in f[0].lower() for w in words)]
+    for n, i, c in near:
+        diag(f"possible match in {tbl}: '{n}' | {i} | {c} users")
+
+
 def users_from_uhs(sn, cfg, sub):
     """Per-user subscription allocations from the user-has-subscription table.
     Tries the license_details sys_id first, then the matching subscription_detail records."""
@@ -817,11 +893,16 @@ def users_from_uhs(sn, cfg, sub):
     sf, uf = cfg.uhs_sub_field, cfg.uhs_user_field
     detail_ids = None
     for tbl in tables:
-        attempts = [("license_details", [sid])]
+        attempts, readable = [("license_details", [sid])], True
         if detail_ids is None:
             detail_ids = subscription_detail_ids(sn, sub)
         if detail_ids and detail_ids != [sid]:
             attempts.append(("subscription_detail", detail_ids))
+        ent_ids, linked = subscription_entitlement_ids(sn, sub)
+        if linked:
+            attempts.append(("subscription_entitlement -> subscription_detail", linked))
+        if ent_ids:
+            attempts.append(("subscription_entitlement", ent_ids))
         for src, ids in attempts:
             q = f"{sf}={ids[0]}" if len(ids) == 1 else f"{sf}IN{','.join(ids)}"
             try:   # probe: ServiceNow ignores unknown fields, so check the field really matches
@@ -830,6 +911,7 @@ def users_from_uhs(sn, cfg, sub):
                     "sysparm_exclude_reference_link": "true"}).get("result", [])
             except urllib.error.HTTPError as e:
                 DIAG.append(f"  uhs table {tbl}: HTTP {e.code}")
+                readable = False
                 break                                   # table missing / unreadable
             if isinstance(probe, dict):
                 probe = [probe]
@@ -840,6 +922,8 @@ def users_from_uhs(sn, cfg, sub):
             users = {val(r.get(uf)) for r in rows if val(r.get(sf)) in ids and val(r.get(uf))}
             diag(f"uhs: {name}: {len(users):,} users from {tbl}.{uf} (matched via {src})")
             return users, tbl
+        if readable:
+            list_uhs_subscriptions(sn, cfg, tbl, name)
     return None, None
 
 
@@ -1568,6 +1652,13 @@ def sheet_name_for(name, used):
     return out
 
 
+def additional_entitlement(cfg, sub):
+    for key in (val(sub.get("name")).lower(), sub.get("_requested_as", "").lower()):
+        if key and key in cfg.additional_entitlement:
+            return cfg.additional_entitlement[key]
+    return 0
+
+
 def as_int(v):
     v = val(v).replace(",", "").strip()
     return int(v) if v.lstrip("-").isdigit() else None
@@ -1583,6 +1674,7 @@ def build_elp_workbook(cfg, items, held, role_names, now):
         name = val(sub.get("name"))
         sheet = sheet_name_for(name, used)
         purchased, allocated = as_int(sub.get("count")), as_int(sub.get("allocated"))
+        add_ent = additional_entitlement(cfg, sub)
         calc = parse_dt(sub.get("last_allocation_cal_on"))
         dormant = custom_n = None
         if users is None:                                  # e.g. ITOM Subscription Units
@@ -1633,33 +1725,48 @@ def build_elp_workbook(cfg, items, held, role_names, now):
                          "listed_roles": "Active holders of SN_PRODUCT_ROLES roles",
                          "groups": "Active members of SN_PRODUCT_GROUPS groups",
                          "roles": "Holders of roles mapped to the product"}.get(method, method)
-                note = ("Per-user subscription: license_details.allocated is not maintained "
-                        "since Washington DC, deployment taken from the assignment list"
+                note = ("Per-user subscription: license_details shows no allocation, so "
+                        "deployment is taken from the user list"
                         if not allocated else "Per-user subscription")
+                if not users:          # not found is not the same as nobody using it
+                    deployment = None
+                    basis = "NOT DETERMINED"
+                    note = ("No users could be found for this product - deployment unknown, "
+                            "not zero. See servicenow_diagnostics.txt")
+        if add_ent:
+            note = (note + "; " if note else "") + \
+                f"entitlement includes {add_ent:,} purchased separately (not in ServiceNow API)"
         elp_rows.append((name, val(sub.get("product_code")), val(sub.get("meter_type")),
-                         method, purchased, allocated, calc, deployment, basis, dormant,
-                         custom_n, sheet, note))
-        print(f"  {sheet:<31} {name[:55]:<55} deployment "
-              f"{deployment if deployment is not None else '-':>9}")
+                         method, purchased, add_ent, allocated, calc, deployment, basis,
+                         dormant, custom_n, sheet, note))
+        ent_txt = (f"{(purchased or 0) + add_ent:,}" if (purchased is not None or add_ent)
+                   else "-")
+        print(f"  {sheet:<31} entitlement {ent_txt:>9}"
+              + (f" (incl. {add_ent:,} separate)" if add_ent else "")
+              + f"  deployment {deployment if deployment is not None else '-':>9}")
 
     header = ["Product (SKU)", "Product code", "Meter type", "Counting method",
-              "Entitlement (purchased)", "ServiceNow allocated",
-              "ServiceNow last calculated (UTC)", "Deployment", "Deployment basis",
-              "Surplus / (shortfall)", "Utilisation", "Compliance status",
-              f"Dormant users ({cfg.dormant_days}d)", "Users with custom roles",
-              "Detail sheet", "Notes", "Report generated (UTC)"]
+              "Entitlement - ServiceNow API", "Entitlement - purchased separately",
+              "Total entitlement", "ServiceNow allocated", "ServiceNow last calculated (UTC)",
+              "Deployment", "Deployment basis", "Surplus / (shortfall)", "Utilisation",
+              "Compliance status", f"Dormant users ({cfg.dormant_days}d)",
+              "Users with custom roles", "Detail sheet", "Notes", "Report generated (UTC)"]
+    # E = API, F = separately purchased, G = total, J = deployment
     rows = []
-    for rn, (name, code, meter, method, ent, alloc, calc, dep, basis, dorm, cust, sheet,
-             note) in enumerate(elp_rows, start=2):
+    for rn, (name, code, meter, method, api, add_ent, alloc, calc, dep, basis, dorm, cust,
+             sheet, note) in enumerate(elp_rows, start=2):
+        ent = (api or 0) + add_ent if (api is not None or add_ent) else None
+        total = ("f", f'IF(AND(E{rn}="",F{rn}=""),"",N(E{rn})+N(F{rn}))',
+                 ent if ent is not None else "", STYLE_INT)
         have = ent is not None and dep is not None
-        surplus = ("f", f'IFERROR(E{rn}-H{rn},"")', ent - dep if have else "", STYLE_INT)
-        util = ("f", f'IFERROR(H{rn}/E{rn},"")',
+        surplus = ("f", f'IFERROR(G{rn}-J{rn},"")', ent - dep if have else "", STYLE_INT)
+        util = ("f", f'IFERROR(J{rn}/G{rn},"")',
                 round(dep / ent, 6) if have and ent else "", STYLE_PCT)
-        status = ("f", f'IF(OR(E{rn}="",H{rn}=""),"",IF(H{rn}>E{rn},"Over-deployed",'
+        status = ("f", f'IF(OR(G{rn}="",J{rn}=""),"",IF(J{rn}>G{rn},"Over-deployed",'
                        f'"Compliant"))', ("Over-deployed" if dep > ent else "Compliant")
                   if have else "", None)
-        rows.append([name, code, meter, method, ent if ent is not None else "",
-                     alloc if alloc is not None else "", calc or "",
+        rows.append([name, code, meter, method, api if api is not None else "", add_ent,
+                     total, alloc if alloc is not None else "", calc or "",
                      dep if dep is not None else "", basis, surplus, util, status,
                      dorm if dorm is not None else "", cust if cust is not None else "",
                      sheet, note, gen])
@@ -1847,9 +1954,9 @@ def main():
             else:
                 method = "roles"
                 ids = sorted(u for u, roles in held.items() if set(roles) & set(by_sub[sid]))
-                diag(f"[WARN] {name}: no user-has-subscription table found - using holders "
-                     f"of roles mapped to this product ({len(ids):,} users). Set SN_UHS_TABLE "
-                     f"to the table your other script uses.")
+                diag(f"[WARN] {name}: no assigned users found in the subscription tables "
+                     f"- using holders of roles mapped to this product ({len(ids):,} users). "
+                     f"See servicenow_diagnostics.txt.")
                 population = cache.get(ids)
         print(f"\n[5/6] Writing files for {name}")
         row, live_users = write_product_files(cfg, sub, method, population, extra, held,
@@ -1884,11 +1991,17 @@ def main():
     elp_path = build_elp_workbook(cfg, elp_items, held, role_names, now)
 
     print("\n[6/6] Summary")
+    by_name = {val(x.get("name")): x for x in subs}
+    for row in summary:
+        sub_ = by_name.get(row[0], {})
+        add = additional_entitlement(cfg, sub_) if sub_ else 0
+        api = as_int(row[6])
+        row += [add, (api or 0) + add if (api is not None or add) else ""]
     write_csv(cfg.path("servicenow_summary.csv"), [
         "product", "method", "users_found", "counts_toward_allocation",
         "asof_servicenow_calc", "servicenow_allocated", "purchased", "difference_vs_allocated",
-        "users_with_custom_roles", f"dormant_{cfg.dormant_days}d", "meter_type", "users_file"],
-        summary)
+        "users_with_custom_roles", f"dormant_{cfg.dormant_days}d", "meter_type", "users_file",
+        "purchased_separately", "total_entitlement"], summary)
     with open(cfg.path("servicenow_diagnostics.txt"), "w", encoding="utf-8") as fh:
         fh.write(f"{SCRIPT_VERSION}\n" + "\n".join(DIAG) + "\n")
     for row in summary:
