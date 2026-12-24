@@ -7,6 +7,11 @@ For every product in SN_PRODUCTS it writes a separate set of files with the
 users counted against that product, why they count (or don't), and the custom
 roles each user holds.
 
+Only Unrestricted User products (App Engine, CSM...) get the reconciliation, the as-of files
+and the Flexera import files. Role-based products (e.g. SPM) get the user + role lists only.
+Resource-metered products (e.g. ITOM Subscription Units) get no user list - they are counted
+on CMDB items, not users.
+
 How users are found for each product (first rule that applies wins)
   1. groups      product listed in SN_PRODUCT_GROUPS -> active members of those groups
   2. all_active  meter type "Unrestricted User"/"Unlimited", or listed in
@@ -26,10 +31,13 @@ not internal integration user, logged in within SN_ACTIVE_LOGIN_DAYS (365).
   SN_ACCESS_TOKEN=                         optional; used first, refreshed on 401
   SN_PRODUCTS=Prod A;Prod B                names as in servicenow_available_products.csv
   SN_PRODUCT_GROUPS=Prod A=Group 1|Group 2;Prod C=Group 3
+  SN_PRODUCT_ROLES=Prod D=role_a|role_b|sn_spm*   role-based product: users = active
+                                           holders of these roles (* = name starts with)
   SN_ALL_USER_PRODUCTS=Prod B              force the all-active-users method
   SN_DORMANT_DAYS=90                       dormant flag (no login in N days / never)
   SN_ACTIVE_LOGIN_DAYS=365                 ServiceNow allocation login window
-  SN_UHS_TABLE=                            optional; auto-detected if blank
+  SN_UHS_TABLE=                            optional; auto-detected if blank (tries
+                                           user_has_subscription first - Washington DC+)
   SN_UHS_SUBSCRIPTION_FIELD=subscription
   SN_UHS_USER_FIELD=user
   SN_PAGE_SIZE=1000
@@ -43,6 +51,13 @@ not internal integration user, logged in within SN_ACTIVE_LOGIN_DAYS (365).
   FLEXERA_PUSH=no                          yes = push both files to Flexera after building
   FLEXERA_TOKEN_URL= / FLEXERA_CLIENT_ID= / FLEXERA_CLIENT_SECRET=
   FLEXERA_UPLOAD_URL= / FLEXERA_IMPORT_URL=          (import URL contains {config_id})
+  SN_ELP_FILE_NAME=ServiceNow_ELP.xlsx     ELP workbook: one sheet per SKU + final ELP sheet
+  SN_ELP_BASIS=asof                        Unrestricted products: asof or live user list
+  SHAREPOINT_PUSH=no                       yes = upload the workbook (replaces the old one)
+  SHAREPOINT_TENANT_ID= / SHAREPOINT_CLIENT_ID= / SHAREPOINT_CLIENT_SECRET=
+  SHAREPOINT_DRIVE_ID=                     or SHAREPOINT_SITE_HOSTNAME + SHAREPOINT_SITE_PATH
+  SHAREPOINT_FOLDER_PATH=                  folder inside the document library
+  SHAREPOINT_HTTP_TIMEOUT_SECONDS=120
   FLEXERA_ASSIGNMENTS_CONFIG_IDS=Product A=<id>;Product B=<id>   one Flexera application
   FLEXERA_ACTIVITIES_CONFIG_IDS=Product A=<id>;Product B=<id>    per product
   (SN_DIAG_* keys belong to the separate diagnostics script and are ignored here)
@@ -80,16 +95,20 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+import zipfile
+from xml.sax.saxutils import escape as xml_escape
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 
-SCRIPT_VERSION = "v13.1 (2026-11-30: TLS fix for Python 3.13+ behind Zscaler)"
+SCRIPT_VERSION = "v15 (2026-12-24: ELP workbook (sheet per SKU + ELP) + SharePoint upload)"
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
 CUSTOM_ROLE_PREFIXES = ("x_", "u_")
 APP_ENGINE_KEYWORD = "app engine"       # unmapped custom tables default to App Engine
-UHS_TABLE_CANDIDATES = ["license_has_user", "sn_sub_man_user_has_subscription",
-                        "sn_sub_man_subscription_user"]
+# Washington DC+ keeps per-user allocations in user_has_subscription (subscription, user),
+# pointing at subscription_detail; older releases used license_has_user (license_details).
+UHS_TABLE_CANDIDATES = ["user_has_subscription", "license_has_user",
+                        "sn_sub_man_user_has_subscription", "sn_sub_man_subscription_user"]
 ROLE_CHUNK = 25
 ID_CHUNK = 100
 TIMEOUT = 120
@@ -187,6 +206,8 @@ class Config:
                      "SN_REFRESH_TOKEN, in .env")
         self.products = env_list("SN_PRODUCTS")
         self.product_groups = parse_product_groups(env("SN_PRODUCT_GROUPS"))
+        # role-based products: product=role1|role2|prefix* -> active holders of those roles
+        self.product_roles = parse_product_groups(env("SN_PRODUCT_ROLES"))
         self.all_user_products = {p.lower() for p in env_list("SN_ALL_USER_PRODUCTS")}
         self.dormant_days = env_int("SN_DORMANT_DAYS", 90)
         self.active_login_days = env_int("SN_ACTIVE_LOGIN_DAYS", 365)
@@ -204,6 +225,12 @@ class Config:
         self.flexera_skip_no_email = env_bool("SN_FLEXERA_SKIP_NO_EMAIL", True)
         # push to Flexera (same keys as the ADO script); default: build files only
         self.flexera_push = env("FLEXERA_PUSH", "no").lower() == "yes"
+        # ELP workbook + SharePoint
+        self.elp_file = env("SN_ELP_FILE_NAME", "ServiceNow_ELP.xlsx")
+        self.elp_basis = env("SN_ELP_BASIS", "asof").lower()
+        if self.elp_basis not in ("asof", "live"):
+            sys.exit("[ERROR] SN_ELP_BASIS must be asof or live")
+        self.sharepoint_push = env("SHAREPOINT_PUSH", "no").lower() == "yes"
         out = env("SN_OUTPUT_DIR", "output")
         self.output_dir = out if os.path.isabs(out) else os.path.join(SCRIPT_DIR, out)
         os.makedirs(self.output_dir, exist_ok=True)
@@ -487,7 +514,7 @@ def fetch_products(sn, cfg):
             slug(f"{n}_{val(r.get('start_date'))}_{r['sys_id'][:6]}")
         print(f"  - {n}  [{val(r.get('meter_type')) or val(r.get('license_type'))}]  "
               f"allocated {val(r.get('allocated'))} / purchased {val(r.get('count'))}")
-        calc = parse_dt(r.get("last_allocation_cal_on"))
+        calc = parse_dt(r.get("last_allocation_cal_on")) if counts_all_active(cfg, r) else None
         if calc:
             age_h = (datetime.now(timezone.utc) - calc).total_seconds() / 3600
             msg = (f"    ServiceNow last calculated this at {val(r.get('last_allocation_cal_on'))} "
@@ -501,7 +528,8 @@ def fetch_products(sn, cfg):
     return selected
 
 
-UI_METRIC_TABLES = ["sn_sub_man_st_subscription_license_detail_metric",
+UI_METRIC_TABLES = ["subscription_detail", "subscription_entitlement",
+                    "sn_sub_man_st_subscription_license_detail_metric",
                     "sn_sub_man_st_subscription_insights",
                     "sn_sub_man_subscription_detail_metric",
                     "sn_sub_man_subscription_insights"]
@@ -513,6 +541,7 @@ def probe_ui_metrics(sn, cfg, selected):
     at the selected subscriptions so both figures can be compared."""
     ids = {r["sys_id"] for r in selected}
     names = {val(r.get("name")).lower() for r in selected}
+    codes = {val(r.get("product_code")).lower() for r in selected if val(r.get("product_code"))}
     found = {}
     for tbl in UI_METRIC_TABLES:
         try:
@@ -522,7 +551,8 @@ def probe_ui_metrics(sn, cfg, selected):
             DIAG.append(f"  UI metric table {tbl}: HTTP {e.code} (not present / not readable)")
             continue
         hits = [r for r in rows
-                if any(val(v) in ids or val(v).lower() in names for v in r.values())]
+                if any(val(v) in ids or val(v).lower() in names or val(v).lower() in codes
+                       for v in r.values())]
         DIAG.append(f"  UI metric table {tbl}: {len(rows):,} rows read, "
                     f"{len(hits):,} for selected products")
         if hits:
@@ -542,15 +572,48 @@ def probe_ui_metrics(sn, cfg, selected):
             print(f"    {tbl} | updated {when} UTC | {json.dumps(nums)[:240]}")
 
 
+UNIT_METER_WORDS = ("unit", "capacity", "display")
+
+
+def counts_all_active(cfg, sub):
+    """Unrestricted User / Unlimited: ServiceNow counts every qualifying active user."""
+    name = val(sub.get("name")).lower()
+    requested = sub.get("_requested_as", "").lower()
+    meter = val(sub.get("meter_type")).lower()
+    return ("unrestricted" in meter or "unlimited" in meter or
+            name in cfg.all_user_products or requested in cfg.all_user_products)
+
+
+def resolve_role_names(wanted, role_names):
+    """Role names from SN_PRODUCT_ROLES -> sys_ids. 'sn_spm*' matches every role starting
+    with sn_spm. Unknown names are reported in the diagnostics file."""
+    by_name = defaultdict(list)
+    for rid, n in role_names.items():
+        by_name[n.lower()].append(rid)
+    out = set()
+    for w in wanted:
+        w = w.strip().lower()
+        hits = ([rid for n, ids in by_name.items() if n.startswith(w[:-1]) for rid in ids]
+                if w.endswith("*") else by_name.get(w, []))
+        if not hits:
+            diag(f"[WARN] SN_PRODUCT_ROLES: no role named '{w}' on the instance")
+        out.update(hits)
+    diag(f"SN_PRODUCT_ROLES: {len(out)} roles matched from {', '.join(wanted)}")
+    return sorted(out)
+
+
 def choose_method(cfg, sub):
     name = val(sub.get("name")).lower()
     requested = sub.get("_requested_as", "").lower()
     if name in cfg.product_groups or requested in cfg.product_groups:
         return "groups"
-    meter = val(sub.get("meter_type")).lower()
-    if "unrestricted" in meter or "unlimited" in meter or \
-            name in cfg.all_user_products or requested in cfg.all_user_products:
+    if name in cfg.product_roles or requested in cfg.product_roles:
+        return "listed_roles"
+    if counts_all_active(cfg, sub):
         return "all_active"
+    meter = val(sub.get("meter_type")).lower()
+    if any(w in meter for w in UNIT_METER_WORDS):
+        return "not_user_based"      # e.g. ITOM Subscription Units: metered on CIs, not users
     return "uhs"
 
 
@@ -723,27 +786,60 @@ def users_from_groups(sn, groups):
     return by_user
 
 
+_SUB_DETAIL = None
+
+
+def subscription_detail_ids(sn, sub):
+    """Washington DC+: user_has_subscription.subscription points at subscription_detail,
+    whose records can have other sys_ids (and names) than license_details. Match them on the
+    product code (SKU), the license_details sys_id, or the exact name."""
+    global _SUB_DETAIL
+    if _SUB_DETAIL is None:
+        _SUB_DETAIL = sn.try_table("subscription_detail", label="subscription_detail",
+                                   quiet=True) or []
+        DIAG.append(f"  subscription_detail: {len(_SUB_DETAIL):,} rows")
+    sid = sub["sys_id"].lower()
+    name = val(sub.get("name")).strip().lower()
+    code = val(sub.get("product_code")).strip().lower()
+    hits = []
+    for r in _SUB_DETAIL:
+        values = {val(v).strip().lower() for v in r.values() if val(v)}
+        if sid in values or (code and code in values) or name in values:
+            hits.append(r["sys_id"])
+    return hits
+
+
 def users_from_uhs(sn, cfg, sub):
-    """Per-user subscription allocations from the user-has-subscription table."""
-    sid = sub["sys_id"]
+    """Per-user subscription allocations from the user-has-subscription table.
+    Tries the license_details sys_id first, then the matching subscription_detail records."""
+    sid, name = sub["sys_id"], val(sub.get("name"))
     tables = [cfg.uhs_table] if cfg.uhs_table else UHS_TABLE_CANDIDATES
+    sf, uf = cfg.uhs_sub_field, cfg.uhs_user_field
+    detail_ids = None
     for tbl in tables:
-        try:   # probe: is the field valid? (ServiceNow ignores unknown fields in queries)
-            probe = sn.get(f"/api/now/table/{tbl}", {
-                "sysparm_query": f"{cfg.uhs_sub_field}={sid}", "sysparm_limit": 1,
-                "sysparm_exclude_reference_link": "true"}).get("result", [])
-        except urllib.error.HTTPError as e:
-            DIAG.append(f"  uhs table {tbl}: HTTP {e.code}")
-            continue
-        if not probe or val(probe[0].get(cfg.uhs_sub_field)) != sid:
-            DIAG.append(f"  uhs table {tbl}: no rows with {cfg.uhs_sub_field}={sid}")
-            continue
-        rows = sn.table(tbl, f"{cfg.uhs_sub_field}={sid}",
-                        fields=[cfg.uhs_user_field, cfg.uhs_sub_field], label=f"{tbl}")
-        users = {val(r.get(cfg.uhs_user_field)) for r in rows
-                 if val(r.get(cfg.uhs_sub_field)) == sid}
-        diag(f"uhs: {len(users):,} users from {tbl}.{cfg.uhs_user_field}")
-        return users, tbl
+        attempts = [("license_details", [sid])]
+        if detail_ids is None:
+            detail_ids = subscription_detail_ids(sn, sub)
+        if detail_ids and detail_ids != [sid]:
+            attempts.append(("subscription_detail", detail_ids))
+        for src, ids in attempts:
+            q = f"{sf}={ids[0]}" if len(ids) == 1 else f"{sf}IN{','.join(ids)}"
+            try:   # probe: ServiceNow ignores unknown fields, so check the field really matches
+                probe = sn.get(f"/api/now/table/{tbl}", {
+                    "sysparm_query": q, "sysparm_limit": 1,
+                    "sysparm_exclude_reference_link": "true"}).get("result", [])
+            except urllib.error.HTTPError as e:
+                DIAG.append(f"  uhs table {tbl}: HTTP {e.code}")
+                break                                   # table missing / unreadable
+            if isinstance(probe, dict):
+                probe = [probe]
+            if not probe or val(probe[0].get(sf)) not in ids:
+                DIAG.append(f"  uhs table {tbl}: no rows for {name} via {src} ids")
+                continue
+            rows = sn.table(tbl, q, fields=[uf, sf], label=tbl)
+            users = {val(r.get(uf)) for r in rows if val(r.get(sf)) in ids and val(r.get(uf))}
+            diag(f"uhs: {name}: {len(users):,} users from {tbl}.{uf} (matched via {src})")
+            return users, tbl
     return None, None
 
 
@@ -833,6 +929,14 @@ def write_product_files(cfg, sub, method, population, extra, held, role_names,
     write_csv(cfg.path(f"{base}_user_roles.csv"), [
         "product", "user_sys_id", "user_name", "email", "role", "is_custom_role",
         "mapped_to_product", "role_type", "custom_tables", "assigned_via"], role_rows)
+
+    if method != "all_active":
+        # role / group / allocation based product: user list + roles only, no reconciliation
+        print(f"\n  {name}  [{method}]  users found: {len(population):,}  "
+              f"(role-based - no reconciliation)")
+        row = [name, method, len(population), "", allocated, val(sub.get("count")), "",
+               n_custom, n_dormant, val(sub.get("meter_type")), f"{base}_users.csv"]
+        return row, list(population)
 
     # reconciliation
     target = int(allocated) if allocated.isdigit() else None
@@ -929,7 +1033,7 @@ def write_asof_file(cfg, sub, population, cache, audit, held, role_names, now):
     calc_on = parse_dt(sub.get("last_allocation_cal_on"))
     if not calc_on:
         diag(f"[WARN] {val(sub.get('name'))}: no last_allocation_cal_on - as-of file skipped")
-        return None, []
+        return None, [], {}
     react, deact = audit
     base, name = sub["_slug"], val(sub.get("name"))
     allocated = val(sub.get("allocated"))
@@ -942,6 +1046,7 @@ def write_asof_file(cfg, sub, population, cache, audit, held, role_names, now):
         candidates += [u for u in cache.get(sorted(deact - active_ids))]
 
     counts, rows, asof_users = defaultdict(int), [], []
+    status_map = {}
     live_total = 0
     bridge = defaultdict(int)          # label -> signed count
     for u in candidates:
@@ -953,6 +1058,7 @@ def write_asof_file(cfg, sub, population, cache, audit, held, role_names, now):
         if deact and u["sys_id"] in deact and not is_active_now and ok:
             status = "deactivated_after_calc (counted at calc)"
         counts[status] += 1
+        status_map[u["sys_id"]] = status
 
         # bridge: why the user is in one count but not the other
         if live_ok and not ok:
@@ -1038,7 +1144,7 @@ def write_asof_file(cfg, sub, population, cache, audit, held, role_names, now):
         lines.append(("note", "", "sys_audit not readable: reactivations/deactivations after "
                                   "the calculation were NOT adjusted"))
     write_csv(cfg.path(f"{base}_asof_reconciliation.csv"), ["item", "users", "note"], lines)
-    return n, asof_users
+    return n, asof_users, status_map
 
 
 # --------------------------------------------------------------------------- #
@@ -1292,6 +1398,357 @@ def push_flexera(outputs):
     print("[flexera] Done. Check Flexera > Data imports for each application.")
 
 
+# =============================================================================== #
+# ELP workbook (.xlsx) - one sheet per SKU + a final ELP sheet. Standard library only
+# (no openpyxl needed). Plain values with one header row per sheet so Power BI can
+# read it; ELP formulas carry their calculated values as well.
+# =============================================================================== #
+_ILLEGAL_XML = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f]")
+EXCEL_EPOCH = datetime(1899, 12, 30, tzinfo=timezone.utc)
+STYLE_HEADER, STYLE_DATE, STYLE_INT, STYLE_PCT = 1, 2, 3, 4
+NS_MAIN = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+NS_REL = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+
+
+def col_letter(i):
+    out, i = "", i + 1
+    while i:
+        i, r = divmod(i - 1, 26)
+        out = chr(65 + r) + out
+    return out
+
+
+def xml_cell(ref, v, style=None):
+    if v is None or v == "":
+        return ""
+    if isinstance(v, tuple) and v and v[0] == "f":           # ("f", formula, cached, style)
+        _, formula, cached, st = v
+        sa = f' s="{st}"' if st else ""
+        if cached is None or cached == "":
+            return f'<c r="{ref}"{sa}><f>{xml_escape(formula)}</f></c>'
+        if isinstance(cached, str):
+            return (f'<c r="{ref}"{sa} t="str"><f>{xml_escape(formula)}</f>'
+                    f'<v>{xml_escape(cached)}</v></c>')
+        return f'<c r="{ref}"{sa}><f>{xml_escape(formula)}</f><v>{cached}</v></c>'
+    if isinstance(v, datetime):
+        serial = (v - EXCEL_EPOCH).total_seconds() / 86400
+        return f'<c r="{ref}" s="{STYLE_DATE}"><v>{serial:.6f}</v></c>'
+    if isinstance(v, (int, float)) and not isinstance(v, bool):
+        st = style if style is not None else (STYLE_INT if isinstance(v, int) else 0)
+        return f'<c r="{ref}"' + (f' s="{st}"' if st else "") + f'><v>{v}</v></c>'
+    text = _ILLEGAL_XML.sub("", str(v))[:32000]
+    sa = f' s="{style}"' if style else ""
+    return (f'<c r="{ref}"{sa} t="inlineStr"><is><t xml:space="preserve">'
+            f'{xml_escape(text)}</t></is></c>')
+
+
+def write_sheet(zf, index, header, rows):
+    ncols = len(header)
+    letters = [col_letter(i) for i in range(ncols)]
+    widths = [len(str(h)) for h in header]
+    for r in rows[:300]:
+        for i, v in enumerate(r[:ncols]):
+            ln = 16 if isinstance(v, datetime) else (len(str(v[2])) if isinstance(v, tuple)
+                                                       else len(str(v)))
+            widths[i] = max(widths[i], min(ln, 60))
+    last, nrows = letters[-1], len(rows) + 1
+    with zf.open(f"xl/worksheets/sheet{index}.xml", "w") as fh:
+        def w(t):
+            fh.write(t.encode("utf-8"))
+        w(f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+          f'<worksheet xmlns="{NS_MAIN}" xmlns:r="{NS_REL}">'
+          f'<dimension ref="A1:{last}{nrows}"/>'
+          '<sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" '
+          'activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>'
+          '<sheetFormatPr defaultRowHeight="15"/><cols>')
+        for i, wd in enumerate(widths):
+            w(f'<col min="{i + 1}" max="{i + 1}" width="{wd + 3}" customWidth="1"/>')
+        w('</cols><sheetData><row r="1">' +
+          "".join(xml_cell(f"{letters[i]}1", h, STYLE_HEADER) for i, h in enumerate(header)) +
+          '</row>')
+        buf = []
+        for rn, r in enumerate(rows, start=2):
+            buf.append(f'<row r="{rn}">' + "".join(
+                xml_cell(f"{letters[i]}{rn}", v) for i, v in enumerate(r[:ncols])) + '</row>')
+            if len(buf) >= 2000:
+                w("".join(buf))
+                buf = []
+        if buf:
+            w("".join(buf))
+        w(f'</sheetData><autoFilter ref="A1:{last}{nrows}"/></worksheet>')
+    return f"$A$1:${last}${nrows}"
+
+
+def write_xlsx(path, sheets):
+    """sheets: list of (name, header, rows). Written to <path>.tmp first, then swapped in."""
+    tmp = path + ".tmp"
+    names = [n for n, _, _ in sheets]
+    with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+        ranges = [write_sheet(zf, i + 1, h, r) for i, (_, h, r) in enumerate(sheets)]
+        zf.writestr("[Content_Types].xml",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                    '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                    '<Default Extension="rels" ContentType="application/vnd.openxmlformats-'
+                    'package.relationships+xml"/><Default Extension="xml" ContentType='
+                    '"application/xml"/><Override PartName="/xl/workbook.xml" ContentType='
+                    '"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
+                    '<Override PartName="/xl/styles.xml" ContentType="application/vnd.'
+                    'openxmlformats-officedocument.spreadsheetml.styles+xml"/>' +
+                    "".join(f'<Override PartName="/xl/worksheets/sheet{i + 1}.xml" ContentType='
+                            '"application/vnd.openxmlformats-officedocument.spreadsheetml.'
+                            'worksheet+xml"/>' for i in range(len(sheets))) + '</Types>')
+        zf.writestr("_rels/.rels",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/'
+                    'relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.'
+                    'org/officeDocument/2006/relationships/officeDocument" Target='
+                    '"xl/workbook.xml"/></Relationships>')
+        sheet_xml = "".join(f'<sheet name="{xml_escape(n, {chr(34): "&quot;"})}" '
+                            f'sheetId="{i + 1}" r:id="rId{i + 1}"/>'
+                            for i, n in enumerate(names))
+        defined = "".join(
+            f'<definedName name="_xlnm._FilterDatabase" localSheetId="{i}" hidden="1">'
+            f"'{xml_escape(n.replace(chr(39), chr(39) * 2))}'!{ranges[i]}</definedName>"
+            for i, n in enumerate(names))
+        zf.writestr("xl/workbook.xml",
+                    f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                    f'<workbook xmlns="{NS_MAIN}" xmlns:r="{NS_REL}"><bookViews>'
+                    f'<workbookView activeTab="{len(sheets) - 1}"/></bookViews>'
+                    f'<sheets>{sheet_xml}</sheets><definedNames>{defined}</definedNames>'
+                    '<calcPr calcId="191029" fullCalcOnLoad="1"/></workbook>')
+        zf.writestr("xl/_rels/workbook.xml.rels",
+                    '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                    '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/'
+                    'relationships">' +
+                    "".join(f'<Relationship Id="rId{i + 1}" Type="http://schemas.openxmlformats'
+                            '.org/officeDocument/2006/relationships/worksheet" Target='
+                            f'"worksheets/sheet{i + 1}.xml"/>' for i in range(len(sheets))) +
+                    f'<Relationship Id="rId{len(sheets) + 1}" Type="http://schemas.'
+                    'openxmlformats.org/officeDocument/2006/relationships/styles" Target='
+                    '"styles.xml"/></Relationships>')
+        zf.writestr("xl/styles.xml",
+                    f'<?xml version="1.0" encoding="UTF-8" standalone="yes"?>\n'
+                    f'<styleSheet xmlns="{NS_MAIN}">'
+                    '<numFmts count="1"><numFmt numFmtId="164" formatCode="yyyy-mm-dd hh:mm"/>'
+                    '</numFmts><fonts count="2"><font><sz val="11"/><name val="Calibri"/>'
+                    '<family val="2"/></font><font><b/><sz val="11"/><color rgb="FFFFFFFF"/>'
+                    '<name val="Calibri"/><family val="2"/></font></fonts>'
+                    '<fills count="3"><fill><patternFill patternType="none"/></fill><fill>'
+                    '<patternFill patternType="gray125"/></fill><fill><patternFill '
+                    'patternType="solid"><fgColor rgb="FF1F3864"/><bgColor indexed="64"/>'
+                    '</patternFill></fill></fills><borders count="1"><border><left/><right/>'
+                    '<top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1">'
+                    '<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+                    '<cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" '
+                    'xfId="0"/><xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" '
+                    'applyFont="1" applyFill="1"/><xf numFmtId="164" fontId="0" fillId="0" '
+                    'borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="3" fontId="0" '
+                    'fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="10" '
+                    'fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/>'
+                    '</cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" '
+                    'builtinId="0"/></cellStyles></styleSheet>')
+    try:
+        os.replace(tmp, path)
+    except PermissionError:
+        sys.exit(f"[elp] {os.path.basename(path)} is open (probably in Excel). Close it and "
+                 f"re-run. This run's workbook is kept as {tmp}")
+
+
+def sheet_name_for(name, used):
+    base = re.sub(r"[\[\]:*?/\\]", "", name.split(" - ")[0].strip()) or "Product"
+    if len(base) > 31:
+        words = base.split()
+        base = "".join(w[0] for w in words[:-1]).upper() + " " + words[-1]
+    base = base[:31].strip()
+    out, n = base, 2
+    while out.lower() in used or out.lower() == "elp":
+        out = f"{base[:28]} {n}"
+        n += 1
+    used.add(out.lower())
+    return out
+
+
+def as_int(v):
+    v = val(v).replace(",", "").strip()
+    return int(v) if v.lstrip("-").isdigit() else None
+
+
+def build_elp_workbook(cfg, items, held, role_names, now):
+    """items: dicts with sub, method, users (None for unit-metered), status, extra, basis."""
+    print("\n[ELP workbook]")
+    sheets, elp_rows, used = [], [], set()
+    gen = now.replace(microsecond=0)
+    for it in items:
+        sub, method, users = it["sub"], it["method"], it["users"]
+        name = val(sub.get("name"))
+        sheet = sheet_name_for(name, used)
+        purchased, allocated = as_int(sub.get("count")), as_int(sub.get("allocated"))
+        calc = parse_dt(sub.get("last_allocation_cal_on"))
+        dormant = custom_n = None
+        if users is None:                                  # e.g. ITOM Subscription Units
+            rows = [["Product (SKU)", name], ["Product code", val(sub.get("product_code"))],
+                    ["Meter type", val(sub.get("meter_type"))],
+                    ["ServiceNow allocated (units)", allocated if allocated is not None else ""],
+                    ["Purchased (units)", purchased if purchased is not None else ""],
+                    ["ServiceNow last calculated (UTC)", calc or ""],
+                    ["Note", "Metered on CMDB resources (Subscription Units), not users - "
+                             "no user list"]]
+            sheets.append((sheet, ["Item", "Value"], rows))
+            deployment, basis = allocated, "ServiceNow allocated subscription units"
+            note = "Unit-metered: deployment = ServiceNow's own allocated units"
+        else:
+            header = ["User sys_id", "User name", "Name", "Email", "User class", "Active",
+                      "Created (UTC)", "Last login (UTC)", "Days since login",
+                      f"Dormant {cfg.dormant_days}d", "Web service only", "Status",
+                      "Custom roles", "Source"]
+            rows = []
+            dormant = custom_n = 0
+            for u in users:
+                uid = u["sys_id"]
+                _, days, dorm = classify(u, cfg, now)
+                custom = sorted(role_names.get(r, r) for r in held.get(uid, {})
+                                if is_custom_role(role_names.get(r, r)))
+                dormant += dorm == "Y"
+                custom_n += bool(custom)
+                status = (it["status"] or {}).get(uid) or \
+                    ("counted (live)" if method == "all_active" else "assigned")
+                rows.append([uid, val(u.get("user_name")), val(u.get("name")),
+                             val(u.get("email")), val(u.get("sys_class_name")),
+                             "Y" if is_true(u.get("active")) else "N",
+                             parse_dt(u.get("sys_created_on")) or "",
+                             parse_dt(u.get("last_login_time")) or "",
+                             days if days != "" else "", dorm,
+                             "Y" if is_true(u.get("web_service_access_only")) else "N",
+                             status, ";".join(custom), (it["extra"] or {}).get(uid, "")])
+            sheets.append((sheet, header, rows))
+            deployment = len(users)
+            if method == "all_active":
+                basis = (f"As of ServiceNow calculation {val(sub.get('last_allocation_cal_on'))}"
+                         f" UTC" if it["basis"] == "asof" else "Live (users who count now)")
+                note = (f"Unrestricted User: every qualifying active user counts; difference vs "
+                        f"ServiceNow allocated {deployment - allocated:+,}"
+                        if allocated is not None else "Unrestricted User")
+            else:
+                basis = {"uhs": "Users assigned in user_has_subscription",
+                         "listed_roles": "Active holders of SN_PRODUCT_ROLES roles",
+                         "groups": "Active members of SN_PRODUCT_GROUPS groups",
+                         "roles": "Holders of roles mapped to the product"}.get(method, method)
+                note = ("Per-user subscription: license_details.allocated is not maintained "
+                        "since Washington DC, deployment taken from the assignment list"
+                        if not allocated else "Per-user subscription")
+        elp_rows.append((name, val(sub.get("product_code")), val(sub.get("meter_type")),
+                         method, purchased, allocated, calc, deployment, basis, dormant,
+                         custom_n, sheet, note))
+        print(f"  {sheet:<31} {name[:55]:<55} deployment "
+              f"{deployment if deployment is not None else '-':>9}")
+
+    header = ["Product (SKU)", "Product code", "Meter type", "Counting method",
+              "Entitlement (purchased)", "ServiceNow allocated",
+              "ServiceNow last calculated (UTC)", "Deployment", "Deployment basis",
+              "Surplus / (shortfall)", "Utilisation", "Compliance status",
+              f"Dormant users ({cfg.dormant_days}d)", "Users with custom roles",
+              "Detail sheet", "Notes", "Report generated (UTC)"]
+    rows = []
+    for rn, (name, code, meter, method, ent, alloc, calc, dep, basis, dorm, cust, sheet,
+             note) in enumerate(elp_rows, start=2):
+        have = ent is not None and dep is not None
+        surplus = ("f", f'IFERROR(E{rn}-H{rn},"")', ent - dep if have else "", STYLE_INT)
+        util = ("f", f'IFERROR(H{rn}/E{rn},"")',
+                round(dep / ent, 6) if have and ent else "", STYLE_PCT)
+        status = ("f", f'IF(OR(E{rn}="",H{rn}=""),"",IF(H{rn}>E{rn},"Over-deployed",'
+                       f'"Compliant"))', ("Over-deployed" if dep > ent else "Compliant")
+                  if have else "", None)
+        rows.append([name, code, meter, method, ent if ent is not None else "",
+                     alloc if alloc is not None else "", calc or "",
+                     dep if dep is not None else "", basis, surplus, util, status,
+                     dorm if dorm is not None else "", cust if cust is not None else "",
+                     sheet, note, gen])
+    sheets.append(("ELP", header, rows))
+    path = cfg.path(cfg.elp_file)
+    write_xlsx(path, sheets)
+    print(f"  -> {cfg.elp_file} ({len(sheets) - 1} SKU sheets + ELP)")
+    return path
+
+
+# =============================================================================== #
+# SharePoint upload (Microsoft Graph, app-only / client credentials)
+# =============================================================================== #
+SP_CHUNK = 320 * 1024 * 32          # 10 MiB upload pieces (Graph needs multiples of 320 KiB)
+
+
+def sp_env(key):
+    v = env(key)
+    if not v or v.startswith("PASTE_"):
+        sys.exit(f"[sharepoint] {key} is missing in .env")
+    return v
+
+
+def sharepoint_upload(path):
+    timeout = env_int("SHAREPOINT_HTTP_TIMEOUT_SECONDS", 120)
+    tenant = sp_env("SHAREPOINT_TENANT_ID")
+    token_url = env("SHAREPOINT_TOKEN_URL") or \
+        f"https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token"
+    graph = (env("SHAREPOINT_GRAPH_URL") or "https://graph.microsoft.com/v1.0").rstrip("/")
+    body = urllib.parse.urlencode({
+        "grant_type": "client_credentials", "client_id": sp_env("SHAREPOINT_CLIENT_ID"),
+        "client_secret": sp_env("SHAREPOINT_CLIENT_SECRET"),
+        "scope": "https://graph.microsoft.com/.default"}).encode()
+    code, data = http_json("POST", token_url,
+                           {"Content-Type": "application/x-www-form-urlencoded"}, body, timeout)
+    if code >= 300 or "access_token" not in data:
+        sys.exit(f"[sharepoint] Token request failed: HTTP {code} {data.get('_error', '')[:300]}"
+                 "\n             Check SHAREPOINT_TENANT_ID / CLIENT_ID / CLIENT_SECRET.")
+    print("[sharepoint] Access token obtained")
+    auth = {"Authorization": f"Bearer {data['access_token']}"}
+
+    drive = env("SHAREPOINT_DRIVE_ID")
+    if not drive:                       # resolve the site's default document library
+        host, site_path = sp_env("SHAREPOINT_SITE_HOSTNAME"), sp_env("SHAREPOINT_SITE_PATH")
+        code, site = http_json("GET", f"{graph}/sites/{host}:{urllib.parse.quote(site_path)}",
+                               auth, None, timeout)
+        if code >= 300 or "id" not in site:
+            sys.exit(f"[sharepoint] Site lookup failed: HTTP {code} {site.get('_error', '')[:300]}")
+        code, d = http_json("GET", f"{graph}/sites/{site['id']}/drive", auth, None, timeout)
+        if code >= 300 or "id" not in d:
+            sys.exit(f"[sharepoint] Drive lookup failed: HTTP {code} {d.get('_error', '')[:300]}")
+        drive = d["id"]
+
+    folder = env("SHAREPOINT_FOLDER_PATH").strip().strip("/")
+    parts = [p for p in folder.split("/") if p] + [os.path.basename(path)]
+    item_path = "/".join(urllib.parse.quote(p, safe="") for p in parts)
+    url = (f"{graph}/drives/{urllib.parse.quote(drive, safe='!')}/root:/{item_path}:"
+           "/createUploadSession")
+    code, sess = http_json("POST", url, {**auth, "Content-Type": "application/json"},
+                           json.dumps({"item": {"@microsoft.graph.conflictBehavior": "replace"}})
+                           .encode(), timeout)
+    if code >= 300 or "uploadUrl" not in sess:
+        hint = {401: "token not accepted", 403: "the app needs write access to this site "
+                "(Sites.ReadWrite.All, or Sites.Selected with write granted on the site)",
+                404: "drive or folder not found - check SHAREPOINT_DRIVE_ID and "
+                     "SHAREPOINT_FOLDER_PATH (relative to the library root)"}.get(code, "")
+        sys.exit(f"[sharepoint] Upload session failed: HTTP {code} "
+                 f"{sess.get('_error', '')[:300]}\n             {hint}")
+
+    size, chunk = os.path.getsize(path), SP_CHUNK
+    start, res = 0, {}
+    with open(path, "rb") as fh:
+        while start < size:
+            piece = fh.read(chunk)
+            end = start + len(piece) - 1
+            code, res = http_json("PUT", sess["uploadUrl"],
+                                  {"Content-Length": str(len(piece)),
+                                   "Content-Range": f"bytes {start}-{end}/{size}"},
+                                  piece, max(timeout, 300))
+            if code >= 300:
+                sys.exit(f"[sharepoint] Upload failed at byte {start}: HTTP {code} "
+                         f"{res.get('_error', '')[:300]}")
+            start = end + 1
+            print(f"[sharepoint] uploaded {start / 1048576:,.1f} / {size / 1048576:,.1f} MB",
+                  end="\r", flush=True)
+    print()
+    print(f"[sharepoint] Done: {os.path.basename(path)} -> {res.get('webUrl') or folder}")
+
+
 # --------------------------------------------------------------------------- #
 def main():
     ap = argparse.ArgumentParser(description="ServiceNow per-product user extract")
@@ -1339,17 +1796,41 @@ def main():
     wanted_roles = {r for r, n in role_names.items() if is_custom_role(n)}
     for sid in by_sub:
         wanted_roles.update(by_sub[sid])
-    held = fetch_role_holders(sn, wanted_roles, role_names) if wanted_roles else {}
+    held = dict(fetch_role_holders(sn, wanted_roles, role_names)) if wanted_roles else {}
 
     print("\n[4/6] Users per product")
     cache = UserCache(sn)
     summary = []
     audit_cache = {"since": None, "data": (None, None)}
     flexera_picks = []
+    elp_items = []
     for sub in subs:
         sid, name = sub["sys_id"], val(sub.get("name"))
         method, extra = methods[sid], {}
-        if method == "groups":
+        if method == "not_user_based":
+            print(f"\n  {name}  [{val(sub.get('meter_type'))}]  metered on resources, not "
+                  f"users - allocated {val(sub.get('allocated'))} / purchased "
+                  f"{val(sub.get('count'))}; no user list")
+            summary.append([name, "not user-based", "", "", "", val(sub.get("allocated")),
+                            val(sub.get("count")), "", "", "", val(sub.get("meter_type")), ""])
+            elp_items.append({"sub": sub, "method": method, "users": None, "status": None,
+                              "extra": None, "basis": ""})
+            continue
+        sub_roles = by_sub.get(sid, {})
+        if method == "listed_roles":
+            wanted = cfg.product_roles.get(name.lower()) or \
+                cfg.product_roles.get(sub.get("_requested_as", "").lower(), [])
+            rids = resolve_role_names(wanted, role_names)
+            listed = fetch_role_holders(sn, rids, role_names) if rids else {}
+            for uid, rmap in listed.items():
+                for rid, hows in rmap.items():
+                    held.setdefault(uid, {}).setdefault(rid, set()).update(hows)
+            sub_roles = {rid: {"tables": set(), "type": "", "sources": {"SN_PRODUCT_ROLES"}}
+                         for rid in rids}
+            population = cache.get(sorted(listed))
+            extra = {u: "roles: " + ";".join(sorted(role_names.get(r, r) for r in listed[u]))
+                     for u in listed}
+        elif method == "groups":
             groups = cfg.product_groups.get(name.lower()) or \
                 cfg.product_groups.get(sub.get("_requested_as", "").lower(), [])
             by_user = users_from_groups(sn, groups)
@@ -1372,25 +1853,35 @@ def main():
                 population = cache.get(ids)
         print(f"\n[5/6] Writing files for {name}")
         row, live_users = write_product_files(cfg, sub, method, population, extra, held,
-                                              role_names, by_sub.get(sid, {}), now)
-        asof_n, asof_users = None, []
+                                              role_names, sub_roles, now)
+        asof_n, asof_users, asof_status_map = None, [], {}
         if method == "all_active" and parse_dt(sub.get("last_allocation_cal_on")):
             calc_on = parse_dt(sub.get("last_allocation_cal_on"))
             if audit_cache.get("since") is None or calc_on < audit_cache["since"]:
                 audit_cache["since"] = calc_on
                 audit_cache["data"] = fetch_active_changes(sn, calc_on)
-            asof_n, asof_users = write_asof_file(cfg, sub, population, cache,
+            asof_n, asof_users, asof_status_map = write_asof_file(cfg, sub, population, cache,
                                                  audit_cache["data"], held, role_names, now)
         row.insert(4, asof_n if asof_n is not None else "")
         summary.append(row)
+        if method == "all_active" and cfg.elp_basis == "asof" and asof_n is not None:
+            elp_items.append({"sub": sub, "method": method, "users": asof_users,
+                              "status": asof_status_map, "extra": extra, "basis": "asof"})
+        else:
+            elp_items.append({"sub": sub, "method": method, "users": live_users,
+                              "status": None, "extra": extra,
+                              "basis": "live" if method == "all_active" else method})
+        if method != "all_active":
+            continue                 # Flexera files only for Unrestricted User products
         if cfg.flexera_basis == "asof" and asof_n is not None:
             flexera_picks.append((sub, asof_users, "asof"))
         else:
             if cfg.flexera_basis == "asof":
-                diag(f"{name}: no as-of count available ({method}) - Flexera files use live")
+                diag(f"{name}: no as-of count available - Flexera files use live")
             flexera_picks.append((sub, live_users, "live"))
 
-    flex_outputs = write_flexera_files(cfg, flexera_picks)
+    flex_outputs = write_flexera_files(cfg, flexera_picks) if flexera_picks else []
+    elp_path = build_elp_workbook(cfg, elp_items, held, role_names, now)
 
     print("\n[6/6] Summary")
     write_csv(cfg.path("servicenow_summary.csv"), [
@@ -1401,13 +1892,27 @@ def main():
     with open(cfg.path("servicenow_diagnostics.txt"), "w", encoding="utf-8") as fh:
         fh.write(f"{SCRIPT_VERSION}\n" + "\n".join(DIAG) + "\n")
     for row in summary:
-        asof = f"as-of calc {row[4]:>9,}  " if isinstance(row[4], int) else ""
-        print(f"  {row[0]:<60} {row[1]:<10} live {row[3]:>9,}  {asof}"
-              f"ServiceNow {row[5]:>8}")
+        if row[1] == "all_active":
+            asof = f"as-of calc {row[4]:>9,}  " if isinstance(row[4], int) else ""
+            print(f"  {row[0]:<60} {row[1]:<10} live {row[3]:>9,}  {asof}"
+                  f"ServiceNow {row[5]:>8}")
+        elif row[1] == "not user-based":
+            print(f"  {row[0]:<60} {'units':<10} allocated {row[5]} / purchased {row[6]}"
+                  f" ({row[10]})")
+        else:
+            print(f"  {row[0]:<60} {row[1]:<10} users {row[2]:>9,}  "
+                  f"(role-based, no reconciliation)  ServiceNow allocated {row[5]}")
     print(f"  Integration users: {'EXCLUDED (SN_EXCLUDE_INTEGRATION_USERS=true)' if cfg.exclude_integration else 'counted (ServiceNow documented rule)'}"
           f" | Flexera files use: {cfg.flexera_basis.upper()} count")
     print(f"\nFiles written to {cfg.output_dir}")
-    if cfg.flexera_push:
+    if cfg.sharepoint_push:
+        print()
+        sharepoint_upload(elp_path)
+    else:
+        print("[sharepoint] SHAREPOINT_PUSH is not 'yes' - workbook built, not uploaded")
+    if not flex_outputs:
+        print("[flexera] No Unrestricted User products selected - no Flexera files")
+    elif cfg.flexera_push:
         print()
         push_flexera(flex_outputs)
     else:
